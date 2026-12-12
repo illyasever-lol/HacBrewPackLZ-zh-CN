@@ -5,14 +5,25 @@
 #include <cstring>
 
 #include "app.h"
+#include "../core/cardcheck.h"
 
 namespace hbp {
 namespace app {
 
-const int MinSavingChoices[] = {0, 5, 10, 15, 20, 25, 30, 40, 50};
+/// The card check's pieces: as the check has them, or small for the tests (HBP_TEST_CARD_FILE).
+CardCheckSizes cardCheckSizes();
 
-/// Space on top of the data itself that's kept free while working.
-constexpr i64 RoomToSpare = 64LL << 20;
+/// About how long something takes, in words for a question before it starts.
+inline std::string aboutHowLong(double seconds) {
+    int minutes = std::max(1, (int)(seconds / 60 + 0.5));
+    if (minutes == 1)
+        return "1 分钟";
+    if (minutes < 60)
+        return format("%d 分钟", minutes);
+    return format("%d 小时 %d 分钟", minutes / 60, minutes % 60);
+}
+
+const int MinSavingChoices[] = {0, 5, 10, 15, 20, 25, 30, 40, 50};
 
 /// A title that wouldn't shrink by even this much is already as small as it gets.
 constexpr double NothingToGain = 0.005;
@@ -32,6 +43,10 @@ constexpr const char* RememberedFailure = "failed ";
 /// After a game's remembered answer, what says its one file, with its DLC or with the other DLC of a game that isn't there, was found damaged
 /// as it was saved.
 constexpr const char* OneFileFailure = "|one file";
+/// After the files that hold a game's DLC with none of their own (App::dlcFailureKeyLocked), what says the file of one of them, made beside this
+/// tool's copy of its game with Game and DLC in one file off, was found damaged as it was saved. It's kept apart from OneFileFailure, so a
+/// failure with the setting on doesn't come back once it's turned off, as the app suggests.
+constexpr const char* DlcFileFailure = "|dlc file";
 
 /// What every remembered answer starts with. It changes when answers from before can't be gone by, because more games can be read than could be
 /// then, or because they weren't right, and they all get worked out again.
@@ -191,6 +206,39 @@ std::string withNextStep(const std::string& failure);
 /// What went wrong in a few plain words, for the list, where a failure as it's said, with its files, offsets and codes, doesn't tell people
 /// much. The failure itself is under About this game. The same sentences as the PC's (Help.PlainReason).
 std::string plainReason(const std::string& failure);
+/// What plainReason says when it has no plainer words for a failure.
+extern const char* const NoPlainReason;
+
+/// What a game file says while a file in the NSP folder wasn't read, as the card turned it down.
+constexpr const char* FileNotRead = "有文件未能读取，请在 + 菜单中刷新列表";
+
+/// What stops a game for now only: a file the card turned down, or the game being open. A tick the person gave it waits underneath.
+inline bool passingBlock(const std::string& blocked) {
+    return blocked == FileNotRead || blocked.rfind("当前已打开", 0) == 0 || blocked.rfind("hacBrewPackLZ 已通过", 0) == 0;
+}
+
+/// The game itself can't be done as it is: it's damaged, an update isn't for it, or the keys or its ticket can't open it. It loses its tick,
+/// whoever gave it. Trouble with the card, the room, memory or a PC may go another way next time.
+inline bool cantBeUsed(const std::string& failure) {
+    std::string plain = plainReason(failure);
+    auto has = [&](const char* text) { return plain.find(text) != std::string::npos; };
+    // An update that needs the original game says to put its file on the SD card, which is no trouble with the card.
+    return wantsKeys(failure) || plain.rfind("需要原始游戏", 0) == 0 ||
+           (!has("SD card") && (has("amaged") || has("keys") || has("ticket") || has("different copy") || has("needs the")));
+}
+
+/// What a row says of a game compressed before that analyzing finds worth making again, and of one its developer or another tool compressed,
+/// in the same words as the PC's (TitleRow.SmallerAgain, TitleRow.UpdatesNeedOriginal). Who made it is for the log and Details.
+constexpr const char* SmallerAgain = "再次压缩可更小";
+constexpr const char* UpdatesNeedOriginal = "其更新补丁届时将需要原始游戏";
+
+/// Who compressed a game before, for the log and Details, as Analyzer.Maker on the PC says it.
+inline std::string makerOf(const TitleJob& job) {
+    if (!isMadeByThisTool(job))
+        return "its developer or another tool";
+    CopyMark mark;
+    return CopyMark::in(job, mark) && !mark.madeBy.empty() ? "hacBrewPackLZ " + mark.madeBy : "hacBrewPackLZ before 1.5.0";
+}
 
 /// A few lines on what people most often need to know, each with where to read the rest.
 struct HelpTopic {
@@ -226,9 +274,6 @@ inline bool isWithinAny(const std::string& path, const std::vector<std::string>&
 inline bool lessNoCase(const std::string& a, const std::string& b) {
     return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end(), [](char x, char y) { return tolower((u8)x) < tolower((u8)y); });
 }
-
-/// What this tool made from a game says so in its name.
-inline bool isOwnOutput(const std::string& path) { return containsNoCase(fileNameOf(path), "[LZ4]"); }
 
 /// When this was built, which the log starts with (app_built.cpp, compiled afresh for every build).
 const char* builtAt();

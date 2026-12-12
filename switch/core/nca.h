@@ -3,6 +3,7 @@
 // so damaged input or an update that doesn't belong to its base stops the job.
 #pragma once
 
+#include <functional>
 #include <map>
 #include <set>
 
@@ -155,13 +156,24 @@ public:
     /// Lets go of what a compressed source holds on to. It's picked up again if the NCA is read again.
     void releaseMemory() { if (_ncz) _ncz->releaseMemory(); }
 
+    /// The version of the title it's part of, which says whether a game has an update in it already.
+    u32 titleVersion = 0;
+
+    /// What a failed hash check means, given where the block is in the section as the hash tree sees it and its size (-1 and 0 for a hash
+    /// table too short).
+    using Why = std::function<std::string(i64 at, int blockSize)>;
+
     /// The section's bytes after decryption, with no other layers applied.
     SourcePtr openPhysical(const NcaFsSection& section);
+    /// The same bytes, with a RomFS's game data checked against its hashes as it's read, so writing the section unchanged checks it in that
+    /// same read. Its hash levels are checked when it's opened. Not for an update's section, which is rebuilt rather than kept.
+    SourcePtr openChecked(const NcaFsSection& section);
     /// The section as the hash tree sees it: an update's section is rebuilt from its base and its own data.
     SourcePtr openLogical(const NcaFsSection& section, NcaFile* baseNca);
     /// The plain RomFS image of a section, with decompression and normally hash checking applied. Verify is false only for
-    /// estimates: hash blocks are large, so checking them defeats reading a small sample.
-    SourcePtr openRomFsImage(const NcaFsSection& section, NcaFile* baseNca, bool verify = true);
+    /// estimates: hash blocks are large, so checking them defeats reading a small sample. Why says what a failed check means where it isn't
+    /// an update's: the game an update is read over says it's the game.
+    SourcePtr openRomFsImage(const NcaFsSection& section, NcaFile* baseNca, bool verify = true, Why why = nullptr);
     /// Up to the size given, it's only read the once, however many times its contents get gone through.
     std::unique_ptr<Pfs0Archive> openPfs0(const NcaFsSection& section, NcaFile* baseNca, bool verify = true, i64 keepInMemory = 0);
 
@@ -185,7 +197,10 @@ private:
     const Bytes& contentKey();
     Bytes readMetaTable(const NcaFsSection& section, i64 offset, i64 size);
     SourcePtr openSparse(const NcaFsSection& section);
-    SourcePtr openIntegrityData(const NcaFsSection& section, SourcePtr logical, const std::string& what, const std::string& hint, bool wantVerify);
+    /// Why is null for a plain "The file is damaged".
+    SourcePtr openIntegrityData(const NcaFsSection& section, SourcePtr logical, const std::string& what, const Why& why, bool wantVerify);
+    /// What a block of an update's section that failed its hash check comes from (NcaFile.WhyMismatch on the PC).
+    std::string whyMismatch(const NcaFsSection& section, NcaFile* baseNca, const SourcePtr& logical, i64 at, int blockSize);
     /// Whether a few blocks of an update's section that come from its base check out against its own hashes, read this way.
     bool fits(const NcaFsSection& section, const std::shared_ptr<DataSource>& logical);
     /// Of each section, whether the base is read as stored rather than as the original was.

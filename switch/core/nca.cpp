@@ -1,6 +1,7 @@
 #include "nca.h"
 
 #include <algorithm>
+#include <cstdlib>
 
 #include "lz4.h"
 #include "ncaout.h"
@@ -308,8 +309,10 @@ private:
 /// An update's view of a section: every range comes either from the base game's section or from the update.
 class IndirectSource : public DataSource {
 public:
-    IndirectSource(SourcePtr original, SourcePtr patch, const Bytes& table, const u8* treeHeader, std::string name)
-        : _original(std::move(original)), _patch(std::move(patch)), _name(std::move(name)) {
+    /// pastEnd: what it means where the update reads past the end of the base game's data, given how far it reads.
+    IndirectSource(SourcePtr original, SourcePtr patch, const Bytes& table, const u8* treeHeader, std::string name,
+                   std::function<std::string(i64)> pastEnd = nullptr)
+        : _original(std::move(original)), _patch(std::move(patch)), _name(std::move(name)), _pastEnd(std::move(pastEnd)) {
         int count = BucketTree::readHeader(treeHeader, _name);
         _virtual.resize((size_t)count);
         _physical.resize((size_t)count);
@@ -337,10 +340,21 @@ public:
             i64 source = _physical[entry] + (offset - _virtual[entry]);
             if (_fromPatch[entry])
                 _patch->read(source, out, n);
-            else if (_original)
-                _original->read(source, out, n);
-            else
+            else if (_original) {
+                try {
+                    _original->read(source, out, n);
+                } catch (const MismatchError&) {
+                    throw;
+                } catch (const ToolError&) {
+                    // A smaller game than the one the update was made for.
+                    if (_pastEnd && source + (i64)n > _original->length())
+                        throw MismatchError(_pastEnd(source + (i64)n));
+                    throw;
+                }
+            } else {
                 throw ToolError(_name + " 需要其本体游戏，但未提供");
+            }
+
 
             offset += (i64)n;
             out += n;
@@ -358,6 +372,27 @@ public:
         return starts;
     }
 
+    /// What it reads from the base game, as it was given.
+    const SourcePtr& original() const { return _original; }
+
+    struct Piece {
+        bool fromOriginal;
+        i64 virt, source, length;
+    };
+
+    /// The parts a stretch of it is made of, in order: each from the base game, at source in it, or from the update.
+    std::vector<Piece> pieces(i64 offset, i64 length) const {
+        std::vector<Piece> found;
+        i64 end = std::min(offset + length, _end);
+        for (int entry = findEntry(_virtual, _end, offset, 0); entry >= 0 && (size_t)entry < _virtual.size() && offset < end; entry++) {
+            size_t e = (size_t)entry;
+            i64 entryEnd = std::min(e + 1 < _virtual.size() ? _virtual[e + 1] : _end, end);
+            found.push_back(Piece{!_fromPatch[e], offset, _physical[e] + (offset - _virtual[e]), entryEnd - offset});
+            offset = entryEnd;
+        }
+        return found;
+    }
+
 private:
     SourcePtr _original;
     SourcePtr _patch;
@@ -366,6 +401,7 @@ private:
     std::vector<char> _fromPatch;
     i64 _end = 0;
     std::string _name;
+    std::function<std::string(i64)> _pastEnd;
     std::atomic<int> _cursor{0};
 };
 
@@ -410,6 +446,17 @@ public:
         }
     }
 
+    /// Whether all of a stretch of it is still here.
+    bool holds(i64 offset, i64 length) const {
+        for (i64 end = offset + length; offset < end;) {
+            int found = findEntry(_virtual, _end, offset, 0);
+            if (found < 0 || !_present[(size_t)found])
+                return false;
+            offset = (size_t)found + 1 < _virtual.size() ? _virtual[(size_t)found + 1] : _end;
+        }
+        return true;
+    }
+
 private:
     SourcePtr _raw;
     i64 _dataStart;
@@ -426,11 +473,14 @@ constexpr int HashSize = 0x20;
 constexpr int WindowSize = 1 << 22;
 
 /// A short last block is hashed with zeros up to the block size, as the firmware does.
-void checkBlocks(u8* buffer, size_t capacity, size_t length, i64 position, const Bytes& hashes, int blockSize, const std::string& what, const std::string& hint) {
+/// Why says what a failed check comes from, given where the block is (or -1 for the table itself); null for a plain "The file is damaged".
+void checkBlocks(u8* buffer, size_t capacity, size_t length, i64 position, const Bytes& hashes, int blockSize, const std::string& what,
+                 const std::function<std::string(i64)>& why) {
     size_t blocks = (length + (size_t)blockSize - 1) / (size_t)blockSize;
     i64 firstBlock = position / blockSize;
     if ((firstBlock + (i64)blocks) * HashSize > (i64)hashes.size())
-        throw MismatchError(what + "：哈希表短于其数据所需长度，文件已损坏" + hint);
+        throw MismatchError(what + "：哈希表短于其数据所需长度，文件已损坏" + (why ? why(-1) : std::string("The file is damaged")));
+
 
     if (length % (size_t)blockSize != 0) {
         size_t padding = (size_t)blockSize - length % (size_t)blockSize;
@@ -442,18 +492,32 @@ void checkBlocks(u8* buffer, size_t capacity, size_t length, i64 position, const
     for (size_t i = 0; i < blocks; i++) {
         u8 hash[HashSize];
         sha256(buffer + i * (size_t)blockSize, (size_t)blockSize, hash);
-        if (memcmp(hash, hashes.data() + (firstBlock + (i64)i) * HashSize, HashSize) != 0)
-            throw MismatchError(format("%s: hash check failed at offset 0x%llx. The file is damaged%s", what.c_str(), (long long)((firstBlock + (i64)i) * blockSize), hint.c_str()));
+        if (memcmp(hash, hashes.data() + (firstBlock + (i64)i) * HashSize, HashSize) != 0) {
+            i64 at = (firstBlock + (i64)i) * blockSize;
+            throw MismatchError(format("%s: hash check failed at offset 0x%llx. %s", what.c_str(), (long long)at, (why ? why(at) : std::string("The file is damaged")).c_str()));
+        }
     }
 }
 
 /// The last level of a hash tree, checking whole blocks against their hashes as they are read.
 class VerifiedSource : public DataSource {
 public:
-    VerifiedSource(SourcePtr data, Bytes hashes, int blockSize, std::string what, std::string hint)
-        : _data(std::move(data)), _hashes(std::move(hashes)), _blockSize(blockSize), _what(std::move(what)), _hint(std::move(hint)), _windowCapacity((size_t)std::max(WindowSize, blockSize)), _window(new u8[_windowCapacity]) {}
+    VerifiedSource(SourcePtr data, Bytes hashes, int blockSize, std::string what, std::function<std::string(i64)> why)
+        : _data(std::move(data)), _hashes(std::move(hashes)), _blockSize(blockSize), _what(std::move(what)), _why(std::move(why)), _windowCapacity((size_t)std::max(WindowSize, blockSize)), _window(new u8[_windowCapacity]) {}
 
     i64 length() const override { return _data->length(); }
+    int blockSize() const { return _blockSize; }
+
+    /// Whether one block, read by itself, matches its hash. Reading through this checks every block of a window, not just the one.
+    bool blockFits(i64 block) {
+        if ((block + 1) * HashSize > (i64)_hashes.size())
+            return false;
+        Bytes buffer((size_t)_blockSize);
+        _data->read(block * _blockSize, buffer.data(), (size_t)std::min<i64>(_blockSize, _data->length() - block * _blockSize));
+        u8 hash[HashSize];
+        sha256(buffer.data(), buffer.size(), hash);
+        return memcmp(hash, _hashes.data() + block * HashSize, HashSize) == 0;
+    }
 
     void read(i64 offset, void* buffer, size_t count) override {
         if (offset < 0 || offset + (i64)count > _data->length())
@@ -476,7 +540,7 @@ private:
         i64 start = offset / _blockSize * _blockSize;
         size_t length = (size_t)std::min<i64>((i64)(_windowCapacity / (size_t)_blockSize * (size_t)_blockSize), _data->length() - start);
         _data->read(start, _window.get(), length);
-        checkBlocks(_window.get(), _windowCapacity, length, start, _hashes, _blockSize, _what, _hint);
+        checkBlocks(_window.get(), _windowCapacity, length, start, _hashes, _blockSize, _what, _why);
         _windowStart = start;
         _windowLength = length;
     }
@@ -485,7 +549,7 @@ private:
     Bytes _hashes;
     int _blockSize;
     std::string _what;
-    std::string _hint;
+    std::function<std::string(i64)> _why;
     size_t _windowCapacity;
     std::unique_ptr<u8[]> _window;
     i64 _windowStart = -1;
@@ -577,6 +641,21 @@ private:
     int _blockEntry = -1;
     int _cursor = 0;
 };
+
+// What follows "hash check failed at offset ..." in an update's section, for each cause, as NcaFile.WhyMismatch says it on the PC. plainReason
+// knows them by these words.
+const char* const GameDamaged = "The game's data there doesn't match its own hashes, so the game is damaged";
+const char* const UpdateDamaged = "The update's own data there doesn't match its hashes, so the update is damaged";
+const char* const Unsure = "The file is damaged, or this update doesn't belong to this base game";
+
+std::string needsOriginal(const std::string& kind) { return "The update needs a part of the original game that the " + kind + " game doesn't have"; }
+
+/// An update that reads past the end of its game's data, as one made for a bigger copy of the game does.
+std::string endsEarly(const std::string& what, u32 version, i64 at) {
+    return format("%s: this update reads the game's data up to 0x%llx, past where it ends, so the update was made for a different copy of the game. ",
+                  what.c_str(), (long long)at) +
+           (version > 0 ? format("This one is v%u, not the original", version) : std::string("This one is the original"));
+}
 
 }  // namespace
 
@@ -700,6 +779,23 @@ SourcePtr NcaFile::openPhysical(const NcaFsSection& section) {
     }
 }
 
+SourcePtr NcaFile::openChecked(const NcaFsSection& section) {
+    if (section.hasIndirect())
+        throw ToolError("Internal error: an update's section can't be kept as it is");
+    // Throws for a section cut down to what its update reads, as reading it any other way does.
+    SourcePtr physical = openLogical(section, nullptr);
+    if (section.fsType() != NcaFsSection::FsRomFs)
+        return physical;
+    std::string what = format("%s section %d", _name.c_str(), section.index);
+    if (section.hashType() != NcaFsSection::HashIntegrity && section.hashType() != NcaFsSection::HashIntegritySha3)
+        throw ToolError(format("%s has a RomFS with hash type %d, which isn't supported", what.c_str(), section.hashType()));
+    SourcePtr data = openIntegrityData(section, physical, what, nullptr, true);
+    i64 start = section.dataLevelOffset(), end = start + section.dataLevelSize();
+    auto joined = std::make_shared<ConcatSource>();
+    joined->add(std::make_shared<SubSource>(physical, 0, start)).add(data).add(std::make_shared<SubSource>(physical, end, physical->length() - end));
+    return joined;
+}
+
 SourcePtr NcaFile::openLogical(const NcaFsSection& section, NcaFile* baseNca) {
     if (section.hasSparse())
         throw ToolError(format("%s only holds part of the game, and the rest of it is in its update", _name.c_str()));
@@ -734,14 +830,19 @@ SourcePtr NcaFile::openLogical(const NcaFsSection& section, NcaFile* baseNca) {
                 original = baseNca->openPhysical(baseSection);
         }
     }
-    return std::make_shared<IndirectSource>(original, physical, table, section.indirectHeader(), _name);
+    if (!original || !baseNca)
+        return std::make_shared<IndirectSource>(original, physical, table, section.indirectHeader(), _name);
+    std::string what = format("%s section %d", _name.c_str(), section.index);
+    u32 version = baseNca->titleVersion;
+    return std::make_shared<IndirectSource>(original, physical, table, section.indirectHeader(), _name,
+                                            [what, version](i64 at) { return endsEarly(what, version, at); });
 }
 
 bool NcaFile::fits(const NcaFsSection& section, const std::shared_ptr<DataSource>& logical) {
     if (section.fsType() != NcaFsSection::FsRomFs)
         return true;
     try {
-        SourcePtr data = openIntegrityData(section, logical, format("%s section %d", _name.c_str(), section.index), "", true);
+        SourcePtr data = openIntegrityData(section, logical, format("%s section %d", _name.c_str(), section.index), nullptr, true);
         i64 start = section.dataLevelOffset();
         std::vector<i64> fromBase;
         for (i64 v : static_cast<IndirectSource*>(logical.get())->fromOriginal()) {
@@ -757,16 +858,24 @@ bool NcaFile::fits(const NcaFsSection& section, const std::shared_ptr<DataSource
     }
 }
 
-SourcePtr NcaFile::openRomFsImage(const NcaFsSection& section, NcaFile* baseNca, bool verify) {
+SourcePtr NcaFile::openRomFsImage(const NcaFsSection& section, NcaFile* baseNca, bool verify, Why why) {
     if (section.fsType() != NcaFsSection::FsRomFs)
         throw ToolError(format("%s section %d is not a RomFS", _name.c_str(), section.index));
 
     SourcePtr logical = openLogical(section, baseNca);
-    std::string hint = section.hasIndirect() ? "，或者该更新补丁不属于此本体游戏" : "";
+    if (section.hasIndirect()) {
+        if (baseNca) {
+            const NcaFsSection* updated = &section;
+            why = [this, updated, baseNca, logical](i64 at, int blockSize) { return whyMismatch(*updated, baseNca, logical, at, blockSize); };
+        } else {
+            why = [](i64, int) { return std::string(Unsure); };
+        }
+    }
+
     std::string what = format("%s section %d", _name.c_str(), section.index);
     if (section.hashType() != NcaFsSection::HashIntegrity && section.hashType() != NcaFsSection::HashIntegritySha3)
         throw ToolError(format("%s has a RomFS with hash type %d, which isn't supported", what.c_str(), section.hashType()));
-    SourcePtr data = openIntegrityData(section, logical, what, hint, verify);
+    SourcePtr data = openIntegrityData(section, logical, what, why, verify);
     return section.hasCompression() ? openCompressed(section, data) : data;
 }
 
@@ -790,6 +899,7 @@ public:
 
     i64 length() const override { return _levelsSize + _dataSize; }
     bool readsAtOnce() const override { return _image->readsAtOnce(); }
+    i64 levelsSize() const { return _levelsSize; }
 
     void read(i64 offset, void* buffer, size_t count) override {
         u8* out = (u8*)buffer;
@@ -859,6 +969,22 @@ public:
 
     i64 length() const override { return _length; }
     bool readsAtOnce() const override { return _image->readsAtOnce(); }
+    const std::string& kind() const { return _kind; }
+
+    /// Whether it has all of a stretch of the original game.
+    bool holds(i64 offset, i64 length) const {
+        for (i64 end = offset + length; offset < end;) {
+            i64 reach = -1;
+            for (auto& range : _kept.ranges) {
+                if (range.original <= offset && offset < range.original + range.length)
+                    reach = std::max(reach, range.original + range.length);
+            }
+            if (reach < 0)
+                return false;
+            offset = reach;
+        }
+        return true;
+    }
 
     void read(i64 offset, void* buffer, size_t count) override {
         u8* out = (u8*)buffer;
@@ -895,13 +1021,154 @@ private:
 }  // namespace
 
 SourcePtr NcaFile::openAsOriginal(const NcaFsSection& section) {
+    Why game = [](i64, int) { return std::string(GameDamaged); };
     for (auto& kept : keptOriginal) {
         if (kept.index == section.index)
-            return std::make_shared<KeptOriginalSource>(openRomFsImage(section, nullptr), kept, _name, isRebuiltCompressed(section) ? "compressed" : "repacked");
+            return std::make_shared<KeptOriginalSource>(openRomFsImage(section, nullptr, true, game), kept, _name, isRebuiltCompressed(section) ? "compressed" : "repacked");
     }
     if (isRebuiltCompressed(section))
-        return std::make_shared<UncompressedRomFsSource>(openRomFsImage(section, nullptr));
+        return std::make_shared<UncompressedRomFsSource>(openRomFsImage(section, nullptr, true, game));
     return openPhysical(section);
+}
+
+// The game's parts of the block have to be in the game file and pass the game's own hashes, or it's the game; a block with none of them is the
+// update's. A block made only of the game's data, whole, that the update's hashes don't take means the update was made for another copy of the
+// game. For a block that mixes the two, blocks made only of the game's data, spread across the section, say which. It reads a few blocks and
+// writes nothing: a solid NCZ isn't read again, as going back could mean decompressing it from its start or into a temporary file. Anything
+// that doesn't settle it says it's either.
+std::string NcaFile::whyMismatch(const NcaFsSection& section, NcaFile* baseNca, const SourcePtr& logicalSource, i64 at, int blockSize) {
+    const NcaFsSection* baseSection = baseNca ? baseNca->section(section.index) : nullptr;
+    auto& logical = static_cast<IndirectSource&>(*logicalSource);
+    SourcePtr original = logical.original();
+    if (at < 0 || !baseSection || !original)
+        return Unsure;
+    try {
+        auto pieces = logical.pieces(at, blockSize);
+        if (pieces.empty())
+            return Unsure;
+        bool anyFromGame = false, allFromGame = true;
+        for (auto& p : pieces) {
+            anyFromGame |= p.fromOriginal;
+            allFromGame &= p.fromOriginal;
+        }
+        if (!anyFromGame)
+            return UpdateDamaged;
+        if (readsInOrder() || baseNca->readsInOrder())
+            return Unsure;
+
+        auto* kept = dynamic_cast<KeptOriginalSource*>(original.get());
+        bool copy = kept || dynamic_cast<UncompressedRomFsSource*>(original.get());
+        SourcePtr sparse = baseSection->hasSparse() ? baseNca->openSparse(*baseSection) : nullptr;
+        std::shared_ptr<VerifiedSource> own;
+        bool ownOpened = false;
+        // What a game file that's whole but isn't what the update was made for means.
+        auto notForIt = [&]() -> std::string {
+            if (kept)
+                return needsOriginal(kept->kind());
+            if (copy)
+                return needsOriginal("compressed");
+            return baseNca->titleVersion > 0
+                       ? format("The game's data there is whole, but this update was made for a different copy of the game. This one is v%u, not the original", baseNca->titleVersion)
+                       : std::string("The game's data there is whole, but this update was made for a different copy of the game. This one is the original");
+        };
+        // Why a stretch the update reads from the game is wrong, or nothing if the game file has it and it passes the game's hashes.
+        auto check = [&](i64 offset, i64 length) -> std::string {
+            if (kept && !kept->holds(offset, length))
+                return needsOriginal(kept->kind());
+            if (baseSection->hasSparse()) {
+                auto* held = dynamic_cast<SparseSource*>(sparse.get());
+                if (!held || !held->holds(offset, length))
+                    return needsOriginal("cut-down");
+            }
+            // A smaller game than the one the update was made for. A copy this app made gives zeros there, as the original's padding has.
+            if (!copy && offset + length > original->length())
+                return notForIt();
+            // A copy this app made is read through its own hashes. The hash levels it gives as the original's are worked out from all of its
+            // game data, which would mean reading all of it, and can't be wrong by themselves, so only what follows them is read.
+            if (copy) {
+                try {
+                    auto* whole = dynamic_cast<UncompressedRomFsSource*>(original.get());
+                    i64 from = whole ? std::max(offset, whole->levelsSize()) : offset;
+                    if (from < offset + length) {
+                        Bytes bytes((size_t)(offset + length - from));
+                        original->read(from, bytes.data(), bytes.size());
+                    }
+                    return "";
+                } catch (const MismatchError&) {
+                    return GameDamaged;
+                }
+            }
+            if (!ownOpened) {
+                ownOpened = true;
+                // For the tests: memory running out here, where the game's own hashes are loaded, the most this asks for at once.
+                if (const char* test = getenv("HBP_TEST_CAUSE_NO_MEMORY"); test && *test)
+                    throw std::bad_alloc();
+                try {
+                    own = std::dynamic_pointer_cast<VerifiedSource>(baseNca->openIntegrityData(*baseSection, original, baseNca->name(), nullptr, true));
+                } catch (const MismatchError&) {
+                    // A game cut down may not have its own hash levels any more.
+                    return baseSection->hasSparse() ? Unsure : GameDamaged;
+                }
+            }
+            if (!own)
+                return Unsure;
+            i64 start = baseSection->dataLevelOffset(), size = own->blockSize();
+            i64 from = std::max(offset, start) - start, to = std::min(offset + length, start + own->length()) - start;
+            for (i64 block = from / size; block * size < to; block++) {
+                if (!own->blockFits(block))
+                    return GameDamaged;
+            }
+            return "";
+        };
+
+        for (auto& p : pieces) {
+            if (!p.fromOriginal)
+                continue;
+            std::string found = check(p.source, p.length);
+            if (!found.empty())
+                return found;
+        }
+        if (allFromGame)
+            return notForIt();
+
+        // Blocks wholly from the game, read with the update's hashes. A run of them is kept as its first block, how many, and how far the
+        // game's offsets are from the update's.
+        auto data = std::dynamic_pointer_cast<VerifiedSource>(openIntegrityData(section, logicalSource, "", nullptr, true));
+        if (!data)
+            return Unsure;
+        i64 start = section.dataLevelOffset(), size = data->blockSize();
+        struct Run {
+            i64 first, count, shift;
+        };
+        std::vector<Run> runs;
+        i64 total = 0;
+        for (auto& p : logical.pieces(start, data->length())) {
+            i64 first = (p.virt - start + size - 1) / size, end = (p.virt + p.length - start) / size;
+            if (p.fromOriginal && end > first) {
+                runs.push_back(Run{first, end - first, p.source - p.virt});
+                total += end - first;
+            }
+        }
+        i64 samples = std::min<i64>(64, total);
+        for (i64 i = 0; i < samples; i++) {
+            i64 k = total * i / samples;
+            size_t r = 0;
+            for (; k >= runs[r].count; r++)
+                k -= runs[r].count;
+            i64 block = runs[r].first + k;
+            std::string found = check(start + block * size + runs[r].shift, size);
+            if (!found.empty())
+                return found;
+            if (!data->blockFits(block))
+                return notForIt();
+        }
+        return samples > 0 ? UpdateDamaged : Unsure;
+    } catch (const ToolError&) {
+        return Unsure;
+    } catch (const std::bad_alloc&) {
+        // Running out of memory only stops this, not the game's own error.
+        return Unsure;
+    }
 }
 
 bool NcaFile::isRebuiltCompressed(const NcaFsSection& section) const {
@@ -991,7 +1258,7 @@ Bytes NcaFile::readMetaTable(const NcaFsSection& section, i64 offset, i64 size) 
     return table;
 }
 
-SourcePtr NcaFile::openIntegrityData(const NcaFsSection& section, SourcePtr logical, const std::string& what, const std::string& hint, bool wantVerify) {
+SourcePtr NcaFile::openIntegrityData(const NcaFsSection& section, SourcePtr logical, const std::string& what, const Why& why, bool wantVerify) {
     const u8* h = section.header.data();
     if (memcmp(h + 0x08, "IVFC", 4) != 0)
         throw ToolError(what + " 没有 IVFC 头");
@@ -1032,6 +1299,15 @@ SourcePtr NcaFile::openIntegrityData(const NcaFsSection& section, SourcePtr logi
     for (int level = levels - 2; level >= 0; level--)
         used[(size_t)level] = std::min(blocksOf(sizes[(size_t)level], level), blocksOf(used[(size_t)level + 1] * HashSize, level));
 
+    // Each level's check says where in the section a failed block is.
+    auto at = [&](int level) -> std::function<std::string(i64)> {
+        if (!why)
+            return nullptr;
+        i64 start = offsets[(size_t)level];
+        int size = 1 << orders[(size_t)level];
+        Why explain = why;
+        return [explain, start, size](i64 position) { return position < 0 ? explain(-1, 0) : explain(start + position, size); };
+    };
     Bytes hashes(h + 0xC8, h + 0xE8);
     for (int level = 0; level < levels - 1; level++) {
         int blockSize = 1 << orders[(size_t)level];
@@ -1041,10 +1317,10 @@ SourcePtr NcaFile::openIntegrityData(const NcaFsSection& section, SourcePtr logi
         size_t checked = (size_t)std::min(sizes[(size_t)level], used[(size_t)level] * blockSize);
         Bytes padded((checked + (size_t)blockSize - 1) / (size_t)blockSize * (size_t)blockSize);
         memcpy(padded.data(), bytes.data(), checked);
-        checkBlocks(padded.data(), padded.size(), checked, 0, hashes, blockSize, what, hint);
+        checkBlocks(padded.data(), padded.size(), checked, 0, hashes, blockSize, what, at(level));
         hashes = std::move(bytes);
     }
-    return std::make_shared<VerifiedSource>(data, std::move(hashes), 1 << orders[(size_t)levels - 1], what, hint);
+    return std::make_shared<VerifiedSource>(data, std::move(hashes), 1 << orders[(size_t)levels - 1], what, at(levels - 1));
 }
 
 SourcePtr NcaFile::openCompressed(const NcaFsSection& section, SourcePtr data) {

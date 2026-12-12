@@ -77,15 +77,18 @@ internal sealed class SendAnswers(Func<string, string?> resolve, Func<Keyset> ke
             // The same as on the Switch: DLC with no game data to it says nothing either way, and margins add up as a sum of squares. Measured,
             // a game under 1 GB, as the Switch lists it, is measured exactly.
             var measuring = options.MeasuringGameOf(jobs.Sum(job => job.InputBytes));
-            estimate = SizeEstimate.Together(jobs.Select(job => measure ? Analyzer.Measure(job, measuring) : Analyzer.Estimate(job, options)).ToList());
+            // A DLC in or beside its game's kept copy is known as that copy is, without reading.
+            estimate = SizeEstimate.Together(jobs.Select(job => Analyzer.KnownAsItIs(job, jobs, set, options) is var asItIs && measure
+                ? Analyzer.Measure(job, measuring, asItIs) : Analyzer.Estimate(job, options, asItIs)).ToList());
             if (jobs.Any(job => job.Contents.Any(c => c.Base?.Packed == true || c.Patch?.Packed == true)))
                 installed = jobs.Sum(CopyMark.InstalledBytes);
         }
-        // Then whether it was measured, what compressing a copy this tool made freed, whether its makers compressed it, and for a game packed
-        // as an NSZ is, what it takes installed as it is, which the Switch compares it with when it installs it. A Switch from before reads past them.
+        // Then whether it was measured, what compressing a copy this tool made freed, whether its makers compressed it, for a game packed as an
+        // NSZ is, what it takes installed as it is, which the Switch compares it with when it installs it, and whether its game data was
+        // compressed before, by anyone. A Switch from before reads past them.
         string text = string.Create(CultureInfo.InvariantCulture,
             $"{estimate.InputBytes} {estimate.OutputBytes} {estimate.MarginBytes} {estimate.RomFsBytes} {estimate.RomFsStoredBytes} {(estimate.AlreadyCompressed ? 1 : 0)} "
-            + $"{(estimate.Measured ? 1 : 0)} {estimate.FreedBytes} {(estimate.ByMakers ? 1 : 0)} {installed}");
+            + $"{(estimate.Measured ? 1 : 0)} {estimate.FreedBytes} {(estimate.ByMakers ? 1 : 0)} {installed} {(estimate.WasCompressed ? 1 : 0)}");
         return new Answer(true, true, Encoding.UTF8.GetBytes(text));
     });
 
@@ -151,7 +154,7 @@ internal sealed class SendAnswers(Func<string, string?> resolve, Func<Keyset> ke
             icons.Add(icon);
             text.Append(CultureInfo.InvariantCulture,
                 $"T\t{title.TitleId:x16}\t{title.Type}\t{title.Version}\t{title.LinkedId:x16}\t{title.Bytes}\t{(title.HoldsOnlyPart ? 1 : 0)}\t{icon.Length}\t{OneLine(title.DisplayVersion ?? "")}\t{OneLine(title.Name ?? "")}"
-                + $"\t{(title.MadeHere ? 1 : 0)}\t{title.OriginalBytes}\n");
+                + $"\t{(title.MadeHere ? 1 : 0)}\t{title.OriginalBytes}\t{(title.Compressed ? 1 : 0)}\n");
         }
         return Together(text, icons);
     }

@@ -734,7 +734,7 @@ void App::detailsOf(Inside& in, const Row& row) {
     // What's wrong comes first, in a few words with what to do.
     DetailsSection wrong{"问题所在"};
     if (!in.problem.empty()) {
-        wrong.lines.push_back({"Opening it", "无法完成", whyItFailed(in.problem)});
+        wrong.lines.push_back({"打开时", "无法完成", whyItFailed(in.problem)});
         wrong.lines.back().bad = true;
     }
     DetailsSection inIt{"内容"};
@@ -764,10 +764,9 @@ void App::detailsOf(Inside& in, const Row& row) {
     if (row.tab == TabInstalled) {
         place.title = "在主机上";
         i64 asSold = compressed && row.hasEstimate && row.estimate.freedBytes > 0 ? row.now + row.estimate.freedBytes : 0;
-        place.lines.push_back({"位置", row.storage == Storage::Nand ? "主机自带存储" : row.storage == Storage::Sd ? "SD 卡" : "游戏卡带",
+        place.lines.push_back({"安装位置", row.storage == Storage::Nand ? "主机内存" : row.storage == Storage::Sd ? "SD 卡" : "游戏卡带",
                                asSold > 0 ? formatSize(asSold) + " 原版容量" : ""});
-        if (compressed && row.hasEstimate && row.estimate.byMakers)
-            place.lines.push_back({"已压缩", "由开发者压缩"});
+
     } else {
         place.title = "文件";
         std::string ext = extensionOf(row.mainFile);
@@ -818,18 +817,32 @@ void App::detailsOf(Inside& in, const Row& row) {
     if (compressed && !(row.hasEstimate && row.estimate.byMakers))
         needs.lines.push_back({"启动所需", "签名补丁", "与所有压缩游戏相同"});
 
-    // What compressing it does, or did.
+    // What compressing it does, or did, and who compressed it before, which only Details and the log say, with what its row says making it
+    // again comes to.
     DetailsSection compressing;
+    std::string maker;
+    try {
+        maker = main && hasCompressedGameData(*main) && row.state != RowState::Done ? makerOf(*main) : "";
+    } catch (const ToolError&) {
+    }
     if (compressed) {
-        compressing.title = row.tab == TabInstalled ? "更新" : "压缩它";
-        if (row.tab == TabInstalled && row.hasEstimate && row.estimate.byMakers)
-            compressing.lines.push_back({"下次更新", "按常规安装", "由开发者压缩，不做改动"});
-        else if (row.tab == TabInstalled)
-            compressing.lines.push_back({"下次更新", "在此整合进本体", "直接覆盖安装会导致无法启动"});
+        compressing.title = "更新";
+        if (row.tab == TabInstalled)
+            compressing.lines.push_back({"压缩状态", "下次更新", "按常规安装"});
+
         else
-            compressing.lines.push_back({"已完成", "已压缩", "安装时直接复制"});
+            compressing.lines.push_back({"完成", "已完成", "已压缩"});
+        if (!maker.empty())
+            compressing.lines.push_back({"安装时直接复制", "由 " + maker});
+
     } else {
-        compressing.title = "压缩它";
+        compressing.title = "压缩状态";
+        if (!maker.empty()) {
+            bool theirs = row.byMakers || (row.hasEstimate && row.estimate.byMakers);
+            bool worth = row.belowMinimum.empty() && !row.notSure && _settings.compress;
+            compressing.lines.push_back({"此前压缩过", "由 " + maker, theirs ? UpdatesNeedOriginal : worth && row.ownCopyAgain() ? SmallerAgain : ""});
+        }
+
         if (_settings.compress)
             compressing.lines.push_back({"处理后", "需要签名补丁才能启动", "与所有压缩游戏相同"});
     }
@@ -854,7 +867,8 @@ void App::detailsOf(Inside& in, const Row& row) {
         in.share = (double)row.now / (double)(row.now + row.estimate.freedBytes);
         in.shareWord = "已节省";
     } else if (compressed) {
-        in.stateLabel = row.hasEstimate && row.estimate.byMakers ? "由开发者压缩，占用" : "压缩后占用";
+        in.stateLabel = "由开发者压缩，占用";
+
         in.stateBig = formatSize(row.now);
     } else if (row.hasEstimate && !row.notSure && row.estimate.sureSavedBytes() > 0 && row.belowMinimum.empty()) {
         in.stateLabel = installed ? "压缩后将占用" : "压缩安装后将占用";
@@ -963,7 +977,7 @@ void App::previewInside(Inside& inside, int index) {
             kind = "Text";
             chips[0] = kind;
             lines = linesOf(data.data(), data.size(), total);
-            std::string count = withCommas(total) + (total == 1 ? " line" : " lines");
+            std::string count = withCommas(total) + " 行";
             chips.push_back((i64)want < node.size ? count + " 的前 " + formatSize((i64)want) : count);
         } else {
             // Any other kind, as yet: its bytes as they are, which is how every kind can be looked at.
@@ -1067,7 +1081,7 @@ void App::saveInside(int index) {
     sys::Lock lock(_mutex);
     inside.saving = false;
     inside.savedTo = where;
-    _toast = "Saved to " + where;
+    _toast = "已保存到 " + where;
     _toastUntil = _time + 5;
     _dirty = true;
 }
@@ -1199,13 +1213,16 @@ void App::updateDetails(u32 pressed, const InputState& input, double dt) {
         goInside();
     } else if (pressed & ButtonX) {
         bool can;
+        std::string key;
         {
             sys::Lock lock(_mutex);
             can = !detailsActionLocked().empty();
+            key = _inside ? _inside->key : "";
         }
         if (can) {
+            // The game on the screen, wherever the list has put it meanwhile.
             closeInside();
-            onlyTheSelected([this] { pressCompress(); });
+            onlyThis(key, [this] { pressCompress(); });
         }
     }
 }

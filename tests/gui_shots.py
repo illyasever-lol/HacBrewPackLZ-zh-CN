@@ -35,6 +35,7 @@ user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
 user32.SendMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
 user32.SendMessageW.restype = ctypes.c_ssize_t
 user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
+user32.ClientToScreen.argtypes = [wt.HWND, ctypes.POINTER(wt.POINT)]
 user32.GetClientRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
 user32.IsWindow.argtypes = [wt.HWND]
 user32.IsWindowVisible.argtypes = [wt.HWND]
@@ -52,6 +53,7 @@ WM_CLOSE = 0x0010
 WM_KEYDOWN = 0x0100
 WM_COMMAND = 0x0111
 WM_MOUSEMOVE = 0x0200
+WM_MOUSEWHEEL = 0x020A
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
 WM_RBUTTONUP = 0x0205
@@ -61,6 +63,10 @@ SWP_NOZORDER = 4
 SWP_NOACTIVATE = 0x10
 VK_ESCAPE = 0x1B
 VK_END = 0x23
+VK_HOME = 0x24
+VK_UP = 0x26
+VK_DOWN = 0x28
+VK_NEXT = 0x22
 VK_RETURN = 0x0D
 IDOK = 1
 IDCANCEL = 2
@@ -90,6 +96,24 @@ def click(hwnd, x, y, settle=0.25):
     user32.PostMessageW(hwnd, WM_LBUTTONDOWN, 1, lparam(x, y))
     user32.PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam(x, y))
     time.sleep(settle)
+
+
+def wheel(hwnd, x, y, notches):
+    """Turns the wheel down by that many notches with the pointer at a point of the window, given in its client coordinates."""
+    point = wt.POINT(x, y)
+    user32.ClientToScreen(hwnd, ctypes.byref(point))
+    user32.SendMessageW(hwnd, WM_MOUSEMOVE, 0, lparam(x, y))
+    user32.PostMessageW(hwnd, WM_MOUSEWHEEL, ((-120 * notches) & 0xFFFF) << 16, lparam(point.x, point.y))
+    time.sleep(0.25)
+
+
+def drag(hwnd, x, y, to):
+    """Presses at a point, moves straight down to another height and lets go, in order."""
+    user32.SendMessageW(hwnd, WM_MOUSEMOVE, 0, lparam(x, y))
+    user32.PostMessageW(hwnd, WM_LBUTTONDOWN, 1, lparam(x, y))
+    user32.PostMessageW(hwnd, WM_MOUSEMOVE, 1, lparam(x, to))
+    user32.PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam(x, to))
+    time.sleep(0.3)
 
 
 def hover(hwnd, x, y):
@@ -413,7 +437,7 @@ def walk_empty(tool, keys):
     report('options open, in the main window', wait_for_name(layout, 'done') and wait_for_name(layout, 'back'))
     if layout.text('done') is not None:
         # What's only for building NSPs by hand stays on the command line.
-        report('the options are only what the GUI goes by', [layout.text(n) for n in sections(layout)] == ['Compression', 'Which games are worth it', 'Output', 'Keys', 'This app'],
+        report('the options are only what the GUI goes by', [layout.text(n) for n in sections(layout)] == ['Compression', 'Which games are worth it', 'Output', 'File names', 'Keys', 'This app'],
                str([layout.text(n) for n in sections(layout)]))
         for page, name in enumerate(sections(layout)):
             click(window, *layout.middle(name))
@@ -664,8 +688,50 @@ def walk_titles(tool, keys, nsp, extra):
     report('Save saves it to Files from games, and says where', wait_until(lambda: 'Saved to' in (layout.text('inside_status') or ''), 15)
            and os.path.isdir(os.path.join(os.path.dirname(nsp), 'Files from games')), str(layout.text('inside_status')))
     shot(window, 'inside_saved')
+    # Both sides of Look inside scroll: the list by its bar, the right side by its bar, the wheel and the keys, and in the smallest window
+    # nothing is drawn past the card. Details scrolls by the keys too.
+    user32.SetWindowPos(window, None, 0, 0, 676, 499, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+    time.sleep(0.5)
+
+    def scrolled():
+        """The list's offset and its most, the preview's offset and its most, and what's drawn past the card, as the window last laid out."""
+        # The window writes where things are when it lays out, so ask it to lay out again first.
+        if layout.text('inside_preview') is not None:
+            nx, ny, nw, nh = layout.where('inside_preview')
+            wheel(window, nx + nw // 2, ny + nh // 2, 0)
+        parts = (layout.text('inside_scroll') or '').split()
+        return list(map(int, parts)) if len(parts) == 5 else [0, 0, 0, 0, -1]
+
+    click(window, *layout.middle('as_bytes'))
+    report('as bytes, a long file has a right side to scroll', wait_until(lambda: scrolled()[3] > 0, 10), str(scrolled()))
+    px, py, pw, ph = layout.where('inside_preview') if layout.text('inside_preview') is not None else (0, 0, 0, 0)
+    wheel(window, px + pw // 2, py + ph // 2, 5)
+    report('the right side scrolls with the wheel', wait_until(lambda: scrolled()[2] > 0, 5), str(scrolled()))
+    before = scrolled()[2]
+    click(window, px + pw // 2, py + ph // 2)
+    user32.PostMessageW(window, WM_KEYDOWN, VK_NEXT, 0)
+    report('and with the keys once it is clicked', wait_until(lambda: scrolled()[2] > before, 5), f'{before} then {scrolled()}')
+    bx, by, bw, bh = layout.where('inside_preview_bar') if layout.text('inside_preview_bar') is not None else (0, 0, 0, 0)
+    before = scrolled()[2]
+    # From the top, with the bar's top end pressed and dragged down.
+    user32.PostMessageW(window, WM_KEYDOWN, VK_HOME, 0)
+    wait_until(lambda: scrolled()[2] == 0, 5)
+    drag(window, bx + bw - 3, by + 12, by + 12 + 80)
+    report("the right side's bar can be dragged", wait_until(lambda: scrolled()[2] > 0, 5), f'{before} then {scrolled()}')
+    # The list's own bar, in whatever folder it is in, as long as it has more than fit.
+    lx, ly, lw, lh = layout.where('inside_list_bar') if layout.text('inside_list_bar') is not None else (0, 0, 0, 0)
+    report('the list has a bar to drag', lw > 0, str(scrolled()))
+    if lw > 0:
+        drag(window, lx + lw - 3, ly + 12, ly + 12 + 60)
+        report("the list's bar can be dragged", wait_until(lambda: scrolled()[0] > 0, 5), str(scrolled()))
+    report('nothing of Look inside is outside the card at the smallest window', wait_until(lambda: scrolled()[4] == 0, 5), str(scrolled()))
+    shot(window, 'inside_small')
     click(window, *layout.middle('back'))
     report('back goes to its Details', wait_for_name(layout, 'look_inside'))
+    user32.PostMessageW(window, WM_KEYDOWN, VK_DOWN, 0)
+    report('Details scrolls with the keys', wait_until(lambda: int((layout.text('details_scroll') or '0').split()[0]) > 0, 5), str(layout.text('details_scroll')))
+    report('and nothing of Details is outside the card at the smallest window', (layout.text('details_scroll') or '').endswith(' 0'), str(layout.text('details_scroll')))
+    shot(window, 'details_small')
     click(window, *layout.middle('back'))
     report('and back again to the list', wait_for_name(layout, 'compress'))
 
@@ -740,6 +806,8 @@ def walk_compress(tool, keys, nsp):
     report('compressing makes an NSP beside the input', len(made) == 1, str(os.listdir(folder)))
     # What came of it, with the way back to the list, and sending what it made as the main thing to do next.
     report('then it says what came of it', wait_until(lambda: layout.heading().startswith('Compressed 1 game'), 10), layout.heading())
+    report('a job with no game made one with its update says nothing about a later update', LATER_UPDATE not in notes(layout)
+           and any(n.startswith('The new files are') for n in notes(layout)), str(notes(layout)))
     report('with a way back to the list', layout.text('back_to_list') == 'Back to the list', str(layout.text('back_to_list')))
     report('and sending what it made as the next thing', layout.text('compress') == 'Send to Switch', str(layout.text('compress')))
     shot(window, 'compressed')
@@ -806,6 +874,102 @@ def walk_compress(tool, keys, nsp):
            f"{layout.text('compress')} / {layout.text('send')}")
     shot(window, 'done_unticked')
     report('closes after a job', finish(process, window))
+
+
+LATER_UPDATE = 'A later update may need the original game: keep its file.'
+
+
+def notes(layout):
+    """What's said below the games on the list or a job's own view, in order."""
+    said = []
+    while (text := layout.text(f'note_{len(said)}')) is not None:
+        said.append(text)
+    return said
+
+
+def walk_original(tool, keys, source, work):
+    """A game made one with its update keeps only the parts of the original game that update reads, and a later update can read others. A
+    job that makes a game one with its update says so as it starts, for a few seconds, in the status line's first line, with how far the job
+    is under it, where a job of more games than fit can't push it out of sight. It isn't said again below the games. From the big button and
+    from Compress this game on a game's Details alike. The game's update is the one make_patch_test.py writes beside it."""
+    update = os.path.join(os.path.dirname(source), 'update.nsp')
+    if not os.path.exists(update):
+        print(f'skipped: what a job with a game and its update says, as there is no {update}', flush=True)
+        return
+    for way in ('the big button', 'Compress this game on its Details'):
+        folder = os.path.join(work, 'original', str(len(way)))
+        os.makedirs(folder, exist_ok=True)
+        write_settings(f'--nspdir={folder}', '--minsaving=Off')
+        process, window = open_gui(tool, keys, [source, update])
+        if not window:
+            report('the main window opens with a game and its update', False)
+            return
+        time.sleep(3)
+        layout = Layout(window)
+        if way == 'the big button':
+            click(window, *layout.compress())
+        else:
+            click(window, *layout.middle('info_0'))
+            if wait_for_name(layout, 'compress_this'):
+                time.sleep(1)
+                click(window, *layout.middle('compress_this'))
+        started = time.time()
+        running = wait_until(lambda: layout.heading().startswith('Compressing 1 game') or layout.heading().startswith('Compressed 1 game'), 10)
+        first, second = layout.text('status_first') or '', layout.text('status') or ''
+        report(f'a job making a game one with its update, from {way}, says as it starts, first in the status line, that a later update may need the original game',
+               running and first == LATER_UPDATE, f'{layout.heading()} / {first} / {second}')
+        if way == 'the big button':
+            report('with how far the job is still under it', second.startswith('All together') or second.endswith('under Done.'), second)
+            report('and not again below the games', LATER_UPDATE not in notes(layout), str(notes(layout)))
+            shot(window, 'original_note')
+        report('the job finishes', wait_until(lambda: layout.heading().startswith('Compressed 1 game'), 120), layout.heading())
+        gone = wait_until(lambda: (layout.text('status_first') or '') != LATER_UPDATE, max(started + 12 - time.time(), 1))
+        report(f'after a few seconds the status line says what the job came to again ({way})', gone and time.time() - started >= 7,
+               f"{time.time() - started:.1f} s: {layout.text('status_first')}")
+        if way == 'the big button':
+            report('the notes below the games say where the new files are, once', any(n.startswith('The new files are') for n in notes(layout))
+                   and LATER_UPDATE not in notes(layout), str(notes(layout)))
+            shot(window, 'original_note_over')
+        report('closes after a job', finish(process, window))
+    write_settings()
+
+
+def walk_original_small(tool, keys, source, large, work):
+    """In the smallest window, the note that a later update may need the original game shows whole while the job runs, over as many lines
+    as it takes, with how far the job is still under it. The big game goes in the same job, so the job is still running while the note is
+    up. The job is stopped once that's seen."""
+    update = os.path.join(os.path.dirname(source), 'update.nsp')
+    if not os.path.exists(update):
+        print(f'skipped: the note in the smallest window, as there is no {update}', flush=True)
+        return
+    folder = os.path.join(work, 'original_small')
+    os.makedirs(folder, exist_ok=True)
+    write_settings(f'--nspdir={folder}', '--minsaving=Off')
+    process, window = open_gui(tool, keys, [source, update, large])
+    if not window:
+        report('the main window opens with a game, its update and a big game', False)
+        return
+    layout = Layout(window)
+    listed = wait_until(lambda: layout.heading().startswith('*To do 2') and layout.text('compress') is not None, 30)
+    # The narrowest the window goes (MainWindow's MinimumSize).
+    user32.SetWindowPos(window, None, 0, 0, 660, 499, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+    time.sleep(0.4)
+    click(window, *layout.compress())
+    shown = wait_until(lambda: layout.heading().startswith('Compressing') and layout.text('status_first') == LATER_UPDATE, 15)
+    running = layout.heading().startswith('Compressing')
+    _, _, needs, given = layout.where('status_first') if shown else (0, 0, 0, 0)
+    _, _, width, height = layout.where('status') if layout.text('status') is not None else (0, 0, 0, 0)
+    second = layout.text('status') or ''
+    report('in the smallest window, all of the note about the original game shows while the job runs',
+           listed and shown and running and (needs <= width or given > layout.s(22)),
+           f'{layout.size[0]} wide, {layout.heading()}; the note needs {needs} of {width} by {given}')
+    report('with how far the job is still under it', running and second.startswith('All together') and height >= given + layout.s(14),
+           f'{second!r} in {height} under {given}')
+    shot(window, 'original_note_small')
+    click(window, *layout.stop())
+    report('Stop stops that job', wait_until(lambda: layout.text('back_to_list') is not None, 60), layout.heading())
+    report('closes after stopping a job', finish(process, window))
+    write_settings()
 
 
 def walk_failed(tool, keys, source, work):
@@ -937,6 +1101,167 @@ def walk_minimum(tool, keys, nsp):
     write_settings()
 
 
+TICKS_NOTE = ('Nothing else gets ticked by itself now.', 'Worth it only turns that back on.')
+
+
+def inside(part, area):
+    x, y, w, h = part
+    ax, ay, aw, ah = area
+    return w > 0 and h > 0 and x >= ax and y >= ay and x + w <= ax + aw and y + h <= ay + ah
+
+
+def ticks(layout):
+    """Each game's tick on the list, by its name: True if it's ticked."""
+    found, i = {}, 0
+    while (said := layout.text(f'tick_{i}')) is not None:
+        state, _, name = said.partition(' ')
+        found[name] = state == 'ticked'
+        i += 1
+    return found
+
+
+def tick_box(layout, name):
+    i = 0
+    while (said := layout.text(f'tick_{i}')) is not None:
+        if said.partition(' ')[2] == name:
+            return layout.middle(f'tick_{i}')
+        i += 1
+    raise AssertionError(f'{name} has no tick box')
+
+
+def arrow_fits(layout, where):
+    """The arrow beside the tick box at the top of the list sits between the box and the views."""
+    if layout.text('tick_menu') is None or layout.text('tick_all') is None:
+        report(f'the arrow sits between the tick box and the views {where}', False, 'no arrow or no tick box')
+        return
+    bx, _, bw, _ = layout.where('tick_all')
+    ax, _, aw, _ = layout.where('tick_menu')
+    views = layout.where('view_todo')[0] - layout.s(3)
+    report(f'the arrow sits between the tick box and the views {where}', bx + bw <= ax and ax + aw <= views,
+           f'box ends at {bx + bw}, arrow {ax} to {ax + aw}, views from {views}')
+
+
+def menu_items(popup, layout):
+    """How many items a menu has, from how tall it is."""
+    return (client_size(popup)[1] - layout.s(8)) // layout.s(32)
+
+
+def walk_ticks(tool, keys, nsp, large, work):
+    """Ticks stay yours. The arrow beside the tick box at the top of the list opens Tick all, Untick all and Worth it only, each there only
+    when it would change something, and a right click on the box opens the same. The first tick that stops another game being ticked by
+    itself says so in the status line, once, with Worth it only drawn as its item on that menu, and all of it shows in the smallest window.
+    The arrow fits between the box and the views at every size, and at 150%."""
+    folder = os.path.join(work, 'ticks')
+    os.makedirs(folder, exist_ok=True)
+    # Both games come in under the minimum, so neither is ticked after its first look, and the big one, which looks the better, is read in full
+    # first. Stopped then, both are still to be read in full, which is when ticking one by hand stops the other being ticked by itself.
+    write_settings('--minsaving=75%', f'--nspdir={folder}')
+    process, window = open_gui(tool, keys, [nsp, large])
+    if not window:
+        report('the main window opens for ticking', False)
+        return
+    layout = Layout(window)
+    wait_until(lambda: layout.text('analyze') is not None, 15)
+    report('the tick box at the top of the list has an arrow beside it', wait_for_name(layout, 'tick_menu', 3))
+    arrow_fits(layout, 'as it opens')
+    shot(window, 'ticks_arrow')
+    click(window, *layout.analyze())
+    measuring = wait_until(lambda: layout.text('measuring') is not None, 90)
+    if layout.text('stop') is not None:
+        click(window, *layout.stop())
+    idle = wait_until(lambda: layout.text('stop') is None and layout.text('measuring') is None, 20)
+    time.sleep(0.5)
+    now = ticks(layout)
+    report('under the minimum, neither game is ticked after its first look', measuring and idle and len(now) == 2 and not any(now.values()),
+           f'measuring {measuring}, stopped {idle}, {now}')
+    small = next((name for name in now if 'Hollow Knight' not in name), None)
+    if small is None:
+        report('the small game is on the list', False, str(now))
+        finish(process, window)
+        return
+
+    # Ticked by hand while the big one is still to be read in full: the note, once.
+    click(window, *tick_box(layout, small))
+    shown = wait_until(lambda: (layout.text('status_first'), layout.text('status')) == TICKS_NOTE, 3)
+    report('ticking a game while another is still to be read in full says so in the status line', shown,
+           f"{layout.text('status_first')!r} / {layout.text('status')!r}")
+    item = layout.text('ticks_note_item')
+    report('with Worth it only drawn apart, inside the status line', item == 'Worth it only' and inside(layout.where('ticks_note_item'), layout.where('status')),
+           f"{item!r} at {layout.where('ticks_note_item') if item is not None else '-'} in {layout.where('status') if layout.text('status') is not None else '-'}")
+    shot(window, 'ticks_note')
+    user32.SetWindowPos(window, None, 0, 0, 676, 499, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+    time.sleep(0.4)
+    still = (layout.text('status_first'), layout.text('status')) == TICKS_NOTE and layout.text('ticks_note_item') is not None
+    _, _, needs, given = layout.where('status_first') if still else (0, 0, 0, 0)
+    report('in the smallest window, all of the note shows', still and inside(layout.where('ticks_note_item'), layout.where('status'))
+           and (needs <= layout.where('status')[2] or given > layout.s(22)), f'{still}, first line needs {needs} by {given}')
+    arrow_fits(layout, 'in the smallest window')
+    shot(window, 'ticks_note_small')
+    user32.SetWindowPos(window, None, 0, 0, 1020, 680, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+    report('the note goes by itself after a few seconds', wait_until(lambda: layout.text('status_first') != TICKS_NOTE[0], 15), str(layout.text('status_first')))
+    report('the ticks are as left: the one ticked by hand, and the other still unticked', ticks(layout) == {**now, small: True}, str(ticks(layout)))
+
+    # The arrow: on a list whose ticks are yours, with one ticked, all three.
+    popup = None
+    if layout.text('tick_menu') is not None:
+        click(window, *layout.middle('tick_menu'))
+        popup = find(POPUP_CLASS, '', 3)
+    report('the arrow opens Tick all, Untick all and Worth it only', bool(popup) and menu_items(popup, layout) == 3,
+           f'{menu_items(popup, layout) if popup else 0} items')
+    if popup:
+        hover(popup, 60, layout.s(4 + 2 * 32 + 16))
+        shot(popup, 'ticks_menu')
+        click(popup, 60, layout.s(4 + 2 * 32 + 16))
+    report('Worth it only ticks what is worth it now: neither, as both are under the minimum', wait_until(lambda: ticks(layout) == now, 3), str(ticks(layout)))
+
+    # Handed back, nothing is ticked and nothing would change but ticking them all, which is all a right click on the box offers.
+    bx, by = layout.middle('tick_all')
+    user32.PostMessageW(window, WM_RBUTTONUP, 0, lparam(bx, by))
+    popup = find(POPUP_CLASS, '', 3)
+    report('a right click on the tick box opens the same menu, with only what would change something', bool(popup) and menu_items(popup, layout) == 1,
+           f'{menu_items(popup, layout) if popup else 0} items')
+    if popup:
+        user32.PostMessageW(popup, WM_KEYDOWN, VK_ESCAPE, 0)
+        time.sleep(0.2)
+    click(window, bx, by)
+    report('the tick box itself ticks them all', wait_until(lambda: ticks(layout) == {name: True for name in now}, 3), str(ticks(layout)))
+    time.sleep(0.5)
+    report('and the note is said only once', layout.text('status_first') != TICKS_NOTE[0], str(layout.text('status_first')))
+    report('closes after ticking from the arrow', finish(process, window))
+
+    # At 150%, with compression off: the arrow still fits, there's no Worth it only, and no note.
+    write_settings('--nocompress=1', f'--nspdir={folder}')
+    process, window = open_gui(tool, keys, [nsp, large], HACBREWPACKLZ_GUI_DPI='144')
+    if window:
+        layout = Layout(window, 1.5)
+        wait_until(lambda: layout.text('tick_menu') is not None and len(ticks(layout)) == 2, 15)
+        arrow_fits(layout, 'at 150%')
+        first = next(iter(ticks(layout)), None)
+        if first is not None:
+            click(window, *tick_box(layout, first))
+        time.sleep(0.5)
+        report('with compression off, ticking by hand says nothing about Worth it only', layout.text('status_first') != TICKS_NOTE[0], str(layout.text('status_first')))
+        popup = None
+        if layout.text('tick_menu') is not None:
+            click(window, *layout.middle('tick_menu'))
+            popup = find(POPUP_CLASS, '', 3)
+        report('and the arrow has Tick all and Untick all, with no Worth it only', bool(popup) and menu_items(popup, layout) == 2,
+               f'{menu_items(popup, layout) if popup else 0} items')
+        if popup:
+            shot(popup, 'ticks_menu_no_compression')
+            user32.PostMessageW(popup, WM_KEYDOWN, VK_ESCAPE, 0)
+            time.sleep(0.2)
+        user32.SetWindowPos(window, None, 0, 0, 676, 499, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+        time.sleep(0.4)
+        arrow_fits(layout, 'at 150% in the smallest window')
+        shot(window, 'ticks_dpi150_small')
+        report('closes at 150%', finish(process, window))
+    else:
+        report('the main window opens at 150%', False)
+    write_settings()
+    shutil.rmtree(folder, ignore_errors=True)
+
+
 def walk_measuring(tool, keys, large, work):
     """Measuring goes on behind the list, so a game's Details still open while it does, as on the home screen and Android."""
     # An empty folder for its copies, so none made before has it on Done.
@@ -967,9 +1292,47 @@ def walk_measuring(tool, keys, large, work):
         click(window, *layout.middle('back'))
         report('and back goes to the list at once, while the game is still being opened', opening and wait_until(lambda: layout.text('compress') is not None, 2),
                'it had already opened' if not opening else 'still on Details after 2 s')
+    # Worth it only waits for measuring to stop, and is looked for beside the tick box, so the arrow is there as an outline, and clicking it
+    # says to stop measuring first.
+    if layout.text('measuring') is not None:
+        report('while it measures, the arrow beside the tick box is there, as an outline', layout.text('tick_menu') == 'outline', repr(layout.text('tick_menu')))
+        if layout.text('tick_menu') is not None:
+            click(window, *layout.middle('tick_menu'))
+        said = wait_until(lambda: layout.text('status_first') == 'Stop measuring first', 3)
+        report('and clicking it says to stop measuring first, in the status line', said, repr(layout.text('status_first')))
+        shot(window, 'ticks_arrow_measuring')
+        # Stopped, and measuring again within the few seconds the words stay: the status line says what's measured.
+        if layout.text('stop') is not None:
+            click(window, *layout.stop())
+            wait_until(lambda: layout.text('stop') is None, 15)
+        if layout.text('analyze') is not None:
+            click(window, *layout.analyze())
+        again = wait_until(lambda: layout.text('measuring') is not None, 15)
+        report('stopped and measuring again at once, the status line says what is measured', again and (layout.text('status_first') or '').startswith('Measuring'),
+               repr(layout.text('status_first')))
+        # The tick box beside the arrow says so too, and ticks nothing, once nothing else is saying it.
+        wait_until(lambda: layout.text('status_first') != 'Stop measuring first', 10)
+        before = layout.text('tick_all')
+        if before is not None and layout.text('measuring') is not None:
+            click(window, *layout.middle('tick_all'))
+        said = wait_until(lambda: layout.text('status_first') == 'Stop measuring first', 3)
+        report('a click on the tick box while it measures says so too, and ticks nothing', said and layout.text('tick_all') == before,
+               f"{layout.text('status_first')!r}, the box says {layout.text('tick_all')!r} after {before!r}")
+    else:
+        report('it was still measuring when the arrow beside the tick box was looked at', False, 'measuring had already ended')
     if layout.text('stop') is not None:
         click(window, *layout.stop())
         wait_until(lambda: layout.text('stop') is None, 15)
+    # Once measuring stops, the arrow is as it always was, and opens its menu.
+    report('once measuring stops, the arrow beside the tick box is no longer an outline', layout.text('tick_menu') == '', repr(layout.text('tick_menu')))
+    popup = None
+    if layout.text('tick_menu') is not None:
+        click(window, *layout.middle('tick_menu'))
+        popup = find(POPUP_CLASS, '', 3)
+    report('and it opens its menu', bool(popup))
+    if popup:
+        user32.PostMessageW(popup, WM_KEYDOWN, VK_ESCAPE, 0)
+        time.sleep(0.3)
     finish(process, window)
 
 
@@ -1120,6 +1483,46 @@ def walk_pick_compressed(tool, keys, work):
     shutil.rmtree(alone, ignore_errors=True)
 
 
+def walk_rename(tool, keys, work):
+    """Rename the file, in a game's right click menu: a copy made here, named by hand, gets the name File names gives it, once Yes is answered."""
+    made = [f for f in os.listdir(work) if '[LZ4]' in f and f.endswith('.nsp')]
+    if not made:
+        report('a compressed game to rename', False, 'compressing made none')
+        return
+    folder = os.path.join(work, 'rename')
+    os.makedirs(folder, exist_ok=True)
+    copy = os.path.join(folder, 'Copy named by hand.nsp')
+    shutil.copyfile(os.path.join(work, made[0]), copy)
+    # Given by itself, so it's on To do, which the list opens on, ready to send.
+    process, window = open_gui(tool, keys, [copy])
+    if not window:
+        report('the main window opens with a copy to rename', False)
+        return
+    layout = Layout(window)
+    wait_until(lambda: layout.text('info_0') is not None, 15)
+    time.sleep(1)
+    _, top, _, h = layout.where('info_0')
+    user32.PostMessageW(window, WM_RBUTTONUP, 0, lparam(layout.size[0] // 3, top + h // 2))
+    popup = find(POPUP_CLASS, '', 3)
+    report('a right click on a copy opens its menu', bool(popup))
+    if popup:
+        shot(popup, 'game_menu_copy')
+        # Rename the file is the one before the last, Remove it from the list: down past the end, then up one.
+        for _ in range(20):
+            user32.PostMessageW(popup, WM_KEYDOWN, VK_DOWN, 0)
+        user32.PostMessageW(popup, WM_KEYDOWN, VK_UP, 0)
+        user32.PostMessageW(popup, WM_KEYDOWN, VK_RETURN, 0)
+        question = find('#32770', 'hacBrewPackLZ', 5)
+        said = dialog_text(question) if question else ''
+        report('Rename the file asks first, with the old name and the new', 'Rename this file?' in said and 'Copy named by hand.nsp' in said and made[0] in said, said)
+        if question:
+            shot(question, 'rename_question')
+            user32.PostMessageW(question, WM_COMMAND, IDYES, 0)
+        report('and Yes renames the file to the name File names gives it', wait_until(lambda: os.listdir(folder) == [made[0]], 10), str(os.listdir(folder)))
+    report('closes after renaming', finish(process, window))
+    shutil.rmtree(folder, ignore_errors=True)
+
+
 def walk_no_keys(tool, nsp, work):
     write_settings('--keyset=' + os.path.join(work, 'no such file.keys'))
     process, window = open_gui(tool, work, [nsp])
@@ -1176,9 +1579,13 @@ def main():
         walk_no_keys(tool, nsp, work)
         walk_titles(tool, keys, nsp, extra)
         walk_compress(tool, keys, nsp)
+        walk_original(tool, keys, source, work)
+        walk_original_small(tool, keys, source, large, work)
         walk_failed(tool, keys, source, work)
         walk_pick_compressed(tool, keys, work)
+        walk_rename(tool, keys, work)
         walk_minimum(tool, keys, nsp)
+        walk_ticks(tool, keys, nsp, large, work)
         walk_themes(tool, keys, nsp)
         walk_measuring(tool, keys, large, work)
         walk_stop(tool, keys, large, work)

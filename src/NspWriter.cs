@@ -19,6 +19,8 @@ internal sealed class NspWriter : IDisposable
     private readonly string _path;
     private readonly string _partPath;
     private readonly FileStream _file;
+    /// <summary>What the NCAs are written through, which keeps RoomCheck.RoomToSpare free on the disk as the file grows.</summary>
+    private readonly RoomKeepingStream _out;
     private readonly long _dataStart;
     private readonly int _expectedFiles;
     private readonly List<(string name, long offset, long size)> _files = [];
@@ -37,6 +39,7 @@ internal sealed class NspWriter : IDisposable
         _file = new FileStream(_partPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 1 << 20);
         _file.SetLength(_dataStart);
         _file.Position = _dataStart;
+        _out = new RoomKeepingStream(_file, Path.GetDirectoryName(Path.GetFullPath(_partPath)) ?? ".");
 
         // On Windows these also cover Ctrl-Break and closing the console window, so a stopped build leaves no partial file.
         // Android apps get no signals: they're stopped from the app, which cleans up the same way.
@@ -59,7 +62,7 @@ internal sealed class NspWriter : IDisposable
         long total = sections.Where(s => s is not null).Sum(s => (s!.Data.Length + 0x1FF) & ~0x1FFL);
         var progress = new ProgressReporter($"Writing {label} NCA", total);
         long start = _file.Position;
-        var info = writer.Write(_file, type, titleId, sections, signer, progress, contentIndex, sdkVersion);
+        var info = writer.Write(_out, type, titleId, sections, signer, progress, contentIndex, sdkVersion);
         progress.Done();
         _files.Add((info.Id + extension, start - _dataStart, info.Size));
         Ui.Detail($"  {info.Id}{extension} ({ProgressReporter.Format(info.Size)})");
@@ -67,7 +70,7 @@ internal sealed class NspWriter : IDisposable
     }
 
     /// <summary>For an NCA that's compressed on its way into the file. It starts right here, and gets its header at the end.</summary>
-    public NcaBuilder BeginNca(NcaWriter writer) => new(writer, _file);
+    public NcaBuilder BeginNca(NcaWriter writer) => new(writer, _out);
 
     public NcaInfo EndNca(NcaBuilder builder, NcaContentType type, ulong titleId, RSA? signer, int contentIndex = 0, uint? sdkVersion = null)
     {
@@ -182,4 +185,67 @@ internal sealed class NspWriter : IDisposable
     }
 
     private static int Align(int value, int alignment) => (value + alignment - 1) & ~(alignment - 1);
+}
+
+/// <summary>
+/// Anything written through this keeps RoomCheck.RoomToSpare free on its disk, as the Switch does (roomToHold). What's free is checked each time
+/// the file grows by another 64 MB, and before every write once it's that close to the limit. Where the system can't say what's free, writing
+/// goes on. The file still belongs to the writer, which closes it.
+/// </summary>
+internal sealed class RoomKeepingStream(FileStream inner, string folder) : Stream
+{
+    private const long Step = 64L << 20;
+    private long _lookedTo;
+
+    private void Look(long end)
+    {
+        if (end <= _lookedTo)
+            return;
+        long length = inner.Length;
+        long free = RoomCheck.FreeWhileWriting(folder, length);
+        if (free < 0)
+        {
+            _lookedTo = long.MaxValue;
+            return;
+        }
+        long most = length + free - RoomCheck.RoomToSpare;
+        long wanted = Math.Max(end, length + Step);
+        if (wanted <= most)
+            _lookedTo = wanted;
+        else if (end <= most)
+            _lookedTo = end;
+        else
+            throw new ToolException(RoomCheck.NoRoomToKeep(folder));
+    }
+
+    public override bool CanRead => inner.CanRead;
+    public override bool CanSeek => inner.CanSeek;
+    public override bool CanWrite => inner.CanWrite;
+    public override long Length => inner.Length;
+    public override long Position { get => inner.Position; set => inner.Position = value; }
+    public override void Flush() => inner.Flush();
+    public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+    public override int Read(Span<byte> buffer) => inner.Read(buffer);
+    public override long Seek(long offset, SeekOrigin origin) => inner.Seek(offset, origin);
+
+    public override void SetLength(long value)
+    {
+        Look(value);
+        inner.SetLength(value);
+    }
+
+    public override void Write(byte[] buffer, int offset, int count)
+    {
+        Look(inner.Position + count);
+        inner.Write(buffer, offset, count);
+    }
+
+    public override void Write(ReadOnlySpan<byte> buffer)
+    {
+        Look(inner.Position + buffer.Length);
+        inner.Write(buffer);
+    }
+
+    // The file is closed by its writer, which deletes it when it isn't finished.
+    protected override void Dispose(bool disposing) { }
 }

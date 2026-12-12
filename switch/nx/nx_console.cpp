@@ -175,14 +175,23 @@ private:
 
 class NxWriter : public ContentWriter {
 public:
-    NxWriter(DirectReader& reader, NcmContentStorage* storage, i64 size) : _reader(reader), _storage(storage), _exact(size >= 0), _size(size >= 0 ? size : GrowBy) {
+    NxWriter(DirectReader& reader, NcmContentStorage* storage, Storage where, i64 size)
+        : _reader(reader), _storage(storage), _where(where), _exact(size >= 0), _size(size >= 0 ? size : GrowBy) {
         check(ncmContentStorageGeneratePlaceHolderId(_storage, &_placeholder), "无法为新副本分配空间");
+
     }
 
     void create() override {
         // The content ID that goes with a placeholder only says which folder to make sure of, and the real one isn't known yet.
         NcmContentId unknown;
         memcpy(unknown.c, _placeholder.uuid.uuid, sizeof(unknown.c));
+        // A copy whose size isn't known yet starts with a big step, as long as that leaves 2% of the storage free (roomToKeepOn).
+        if (!_exact) {
+            _total = totalNow();
+            _size = roomToHold(0, 0, GrowBy, freeNow(), roomToKeepOn(_total));
+            if (_size < 0)
+                throw ToolError(noRoomToKeep(storageName(_where), roomToKeepOn(_total), _total));
+        }
         Result rc = ncmContentStorageCreatePlaceHolder(_storage, &unknown, &_placeholder, _size);
         if (R_FAILED(rc) && !_exact) {
             _size = 0;
@@ -255,10 +264,45 @@ private:
     static constexpr i64 GrowBy = 1LL << 30;
     static constexpr i64 FlushEvery = 256LL << 20;
 
+    /// What's free on the storage, besides what the placeholder already holds. If the console won't say, the job stops rather than risk taking
+    /// the last of it.
+    i64 freeNow() {
+        // A turned-down answer can be passing, so it's asked a few times over a moment before the job stops.
+        constexpr int Tries = 4;
+        s64 free = 0;
+        Result rc = 0;
+        for (int attempt = 1; attempt <= Tries; attempt++) {
+            rc = ncmContentStorageGetFreeSpaceSize(_storage, &free);
+            if (R_SUCCEEDED(rc))
+                return free;
+            if (attempt < Tries)
+                svcSleepThread(50'000'000LL * attempt);
+        }
+        throw ToolError(roomNotKnown(storageName(_where), codeOf(rc)));
+    }
+
+    /// How big the storage is, which says how much of it stays free. If the console won't say, the job stops, as for what's free.
+    i64 totalNow() {
+        constexpr int Tries = 4;
+        s64 total = 0;
+        Result rc = 0;
+        for (int attempt = 1; attempt <= Tries; attempt++) {
+            rc = ncmContentStorageGetTotalSpaceSize(_storage, &total);
+            if (R_SUCCEEDED(rc) && total > 0)
+                return total;
+            if (attempt < Tries)
+                svcSleepThread(50'000'000LL * attempt);
+        }
+        throw ToolError(roomNotKnown(storageName(_where), R_FAILED(rc) ? codeOf(rc) : std::string("no answer")));
+    }
+
     void grow(i64 end) {
         if (_exact)
             throw ToolError("内部错误：实际写入量大于占位预留量");
-        i64 wanted = std::max(end, _size + GrowBy);
+        i64 wanted = roomToHold(_size, end, GrowBy, freeNow(), roomToKeepOn(_total));
+        if (wanted < 0)
+            throw ToolError(noRoomToKeep(storageName(_where), roomToKeepOn(_total), _total));
+
         flushWrites();
         Result rc = ncmContentStorageSetPlaceHolderSize(_storage, &_placeholder, wanted);
         if (R_FAILED(rc) && wanted > end) {
@@ -293,9 +337,12 @@ private:
 
     DirectReader& _reader;
     NcmContentStorage* _storage;
+    Storage _where;
     NcmPlaceHolderId _placeholder;
     bool _exact;
     i64 _size;
+    /// How big the storage is, asked once when one of unknown size is made.
+    i64 _total = 0;
     i64 _end = 0;
     i64 _unflushed = 0;
     bool _created = false;
@@ -398,9 +445,15 @@ public:
             if (meta.storage == Storage::GameCard) {
                 readContents(meta);
                 game.metas.push_back(meta);
-            } else if (readContents(meta)) {
-                game.metas.push_back(meta);
+                continue;
             }
+            // A part that isn't there, as with an archived game, is noted so that swapping in a copy can leave it out. A part the console won't
+            // answer about isn't counted as missing.
+            Found found = readContents(meta);
+            if (found == Found::Yes)
+                game.metas.push_back(meta);
+            else if (found == Found::No)
+                game.emptyRecords.push_back(record);
         }
 
         u64 self = 0, running = 0, process = 0;
@@ -432,6 +485,41 @@ public:
     }
 
     SourcePtr openContent(Storage storage, const ContentId& id, i64 size) override { return std::make_shared<NxContent>(*_reader, readableStorage(storage), storage, id, size); }
+
+    std::vector<InstalledPart> installedParts() override {
+        sys::giveWay();
+        std::vector<InstalledPart> parts;
+        for (Storage storage : {Storage::Nand, Storage::Sd}) {
+            auto& side = _sides[indexOf(storage)];
+            if (!side.databaseOpen)
+                continue;
+            // The console says how many there are along with as many as there's room for, so asking again with room for them all gets the rest.
+            std::vector<NcmApplicationContentMetaKey> keys(1024);
+            s32 total = 0, written = 0;
+            Result rc = 0;
+            for (int asked = 0; asked < 2; asked++) {
+                rc = ncmContentMetaDatabaseListApplication(&side.database, &total, &written, keys.data(), (s32)keys.size(), NcmContentMetaType_Unknown);
+                if (R_FAILED(rc) || total <= (s32)keys.size())
+                    break;
+                keys.resize((size_t)total);
+            }
+            // Half of what's installed would put games back with half their parts, so nothing is put back without all of it.
+            if (R_FAILED(rc))
+                throw ToolError(format("Couldn't read what's installed on %s (%s)", storageName(storage), codeOf(rc).c_str()));
+            for (s32 i = 0; i < written && i < (s32)keys.size(); i++) {
+                const NcmApplicationContentMetaKey& found = keys[(size_t)i];
+                InstalledPart part;
+                part.key.id = found.key.id;
+                part.key.version = found.key.version;
+                part.key.type = found.key.type;
+                part.key.installType = found.key.install_type;
+                part.storage = storage;
+                part.applicationId = found.application_id;
+                parts.push_back(part);
+            }
+        }
+        return parts;
+    }
 
     std::vector<u64> cardApplications() override {
         std::vector<u64> list;
@@ -469,7 +557,7 @@ public:
         return side.storageOpen && R_SUCCEEDED(ncmContentStorageGetTotalSpaceSize(&side.storage, &size)) ? size : 0;
     }
 
-    std::unique_ptr<ContentWriter> createContent(Storage storage, i64 size) override { return std::make_unique<NxWriter>(*_reader, contentStorage(storage), size); }
+    std::unique_ptr<ContentWriter> createContent(Storage storage, i64 size) override { return std::make_unique<NxWriter>(*_reader, contentStorage(storage), storage, size); }
 
     void deletePlaceholder(Storage storage, const std::string& token) override {
         Bytes bytes;
@@ -561,8 +649,11 @@ public:
     }
 
     void setRecords(u64 applicationId, const std::vector<std::pair<MetaKey, Storage>>& list) override {
-        // It isn't there the first time a game gets installed, and that's fine.
-        nsextDeleteRecords(&_manager, applicationId);
+        // There's no list the first time a game is installed, which gives 2016-0002 and is fine. Any other error goes in the log, since the
+        // list pushed next is then added to the old one.
+        Result deleted = nsextDeleteRecords(&_manager, applicationId);
+        if (R_FAILED(deleted) && codeOf(deleted) != "2016-0002")
+            sink().message(format("The console didn't take away its old list for this game (%s)", codeOf(deleted).c_str()));
         if (list.empty())
             return;
         std::vector<NsextRecord> records;
@@ -777,17 +868,25 @@ private:
         }
     }
 
-    /// False if it isn't actually on this console, as with a game the system has archived.
-    bool readContents(InstalledMeta& meta) {
+    enum class Found { Yes, No, CantTell };
+
+    /// Yes when its contents were read. No when every storage it could be on says it isn't there, as with a game the system has archived.
+    /// CantTell when one of them wouldn't say.
+    Found readContents(InstalledMeta& meta) {
         NcmContentMetaKey key = toNcm(meta.key);
         Storage order[] = {meta.storage, Storage::Sd, Storage::Nand};
+        bool unsure = false;
         for (Storage storage : order) {
             // What's on a game card is only read from the card's own records, while it's in.
             if (meta.storage == Storage::GameCard ? storage != Storage::GameCard || !openCard() : storage != Storage::Sd && storage != Storage::Nand)
                 continue;
             auto& side = storage == Storage::GameCard ? _card : _sides[indexOf(storage)];
             bool has = false;
-            if (!side.databaseOpen || R_FAILED(ncmContentMetaDatabaseHas(&side.database, &has, &key)) || !has)
+            if (!side.databaseOpen || R_FAILED(ncmContentMetaDatabaseHas(&side.database, &has, &key))) {
+                unsure = true;
+                continue;
+            }
+            if (!has)
                 continue;
             // Only a base game's say anything the app goes by.
             u8 attributes = 0;
@@ -818,9 +917,9 @@ private:
                 start += written;
             }
             meta.storage = storage;
-            return true;
+            return Found::Yes;
         }
-        return false;
+        return unsure ? Found::CantTell : Found::No;
     }
 
     std::unique_ptr<FirmwareView> mount(Storage storage, const ContentId& id, u64 programId, FsFileSystemType type) {

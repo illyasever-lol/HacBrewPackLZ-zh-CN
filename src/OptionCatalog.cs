@@ -112,6 +112,7 @@ internal static class OptionCatalog
         },
         new("--measure", "完整分析", OptionKind.Toggle, OptionUse.Convert,
             "开启后，在快速预览每个游戏之外还会完整读取全部数据（不写入任何文件），优先处理可能改变结论的游戏，使每项数值精确并自动勾选值得处理的游戏。期间列表仍可使用，压缩或其他操作会中止分析。关闭时，快速预览无法确认的游戏保持未勾选。")
+
         {
             Default = "1", DefaultApplies = true,
             Brief = "完整读取每个游戏，得出精确数值",
@@ -156,6 +157,12 @@ internal static class OptionCatalog
         {
             CommandHelp = "把同一 Title ID 下的本体、更新补丁和 DLC 打包进一个 NSP，每个标题保留自己的 CNMT",
         },
+        new("--clonename", "游戏分身", OptionKind.Toggle, Rebuilds,
+            "开启后可右键编辑游戏打包 TID，同一游戏可安装多份，互不冲突。")
+        {
+            Brief = "右键编辑 TID，同一游戏安装多份",
+            CommandHelp = "Enable right-click TID editing to install one game more than once",
+        },
         new("--verify", "校验每个生成的 NSP", OptionKind.Toggle, Rebuilds,
             "回读新生成的文件并完整校验，耗时会更长。")
         {
@@ -174,7 +181,24 @@ internal static class OptionCatalog
         },
     ]);
 
+    private const string NamePartHelp = "新建和重命名的文件名是否包含此项。";
+
+    /// <summary>Which parts a game's new file name has. The screens show what a name is like under each, as it's ticked (Settings.HelpOf).</summary>
+    public static readonly OptionGroup Names = new("文件名",
+    [
+        new("--noidinname", "标题 ID", OptionKind.Toggle, Rebuilds, NamePartHelp) { Inverted = true, CommandHelp = "文件名中不包含标题 ID" },
+        new("--versioninname", "版本", OptionKind.Choice, Rebuilds,
+            "可读 = 游戏显示的版本号。数字 = 主机识别的版本号，便于从文件名读取的工具使用。")
+        {
+            Choices = FileNames.VersionChoices, Default = "Number",
+            CommandHelp = "新文件名中的版本：可读（游戏显示）、数字或关闭。默认数字。--noversioninname 即关闭",
+        },
+        new("--nodlccountinname", "DLC 数量", OptionKind.Toggle, Rebuilds, NamePartHelp) { Inverted = true, CommandHelp = "文件名中不包含 DLC 数量" },
+        new("--nolz4inname", "[LZ4]", OptionKind.Toggle, Rebuilds, NamePartHelp) { Inverted = true, CommandHelp = "文件名中不包含 [LZ4]" },
+    ]);
+
     public static readonly OptionGroup Keys = new("密钥与签名",
+
     [
         new("--keyset", "密钥文件", OptionKind.File, All,
             "主机密钥文件。程序会自动查找旁边的 prod.keys。")
@@ -320,7 +344,7 @@ internal static class OptionCatalog
         },
     ]);
 
-    public static readonly OptionGroup[] Groups = [Compression, Worthwhile, Output, Keys, Versions, BuildFolders, BuildTitle, Updates];
+    public static readonly OptionGroup[] Groups = [Compression, Worthwhile, Output, Names, Keys, Versions, BuildFolders, BuildTitle, Updates];
 
     /// <summary>Looks for a newer version there and then. The command line has the update command instead.</summary>
     public static readonly OptionSpec CheckForUpdates = new("check-for-updates", "检查新版本", OptionKind.Action, 0,
@@ -365,6 +389,7 @@ internal static class OptionCatalog
         WithoutCommandLineOnly(Compression), Worthwhile, WithoutCommandLineOnly(Output),
         Keys, Versions,
         Updates with { Title = "本程序", Options = [.. Updates.Options, CheckForUpdates, ShowWelcome] },
+
     ];
 
     public static IEnumerable<OptionSpec> AllOptions => Groups.SelectMany(g => g.Options);
@@ -517,6 +542,9 @@ internal sealed class Settings
                 // list started on everything, and does the once more.
                 else if (flag == "--showcompressed" && value == "1")
                     settings._values.TryAdd(ViewKey, "everything");
+                // Version in names, on or off before, is now a choice of three: off stays off.
+                else if (flag == "--noversioninname" && value == "1")
+                    settings._values.TryAdd("--versioninname", "Off");
             }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -552,6 +580,17 @@ internal sealed class Settings
 
     /// <summary>The value as entered, with a toggle's being "1" when its flag is on. Empty means the default.</summary>
     public string Get(string flag) => _values.GetValueOrDefault(flag, "");
+
+    /// <summary>What the screens say under an option: for a part of a file name, with what a game's name is like as they're ticked now.</summary>
+    public string HelpOf(OptionSpec option)
+    {
+        if (!OptionCatalog.Names.Options.Contains(option))
+            return option.Help;
+        // Each is on while its flag isn't, and the version is as it's chosen. The example is the one 1.6.0 shows, with its real values.
+        var parts = new NameParts(Get("--noidinname") != "1", true, Get("--nodlccountinname") != "1", Get("--nolz4inname") != "1");
+        parts = FileNames.WithVersion(parts, Get("--versioninname")) ?? parts;
+        return $"{option.Help}\nLike: {FileNames.ForGame("DAVE THE DIVER", 0x010097F018538000, 3080192, 6, true, parts, "1.0.6.1267")}";
+    }
 
     /// <summary>What's set, as it's saved.</summary>
     public IEnumerable<string> Lines() => _values.Select(v => $"{v.Key}={v.Value}");

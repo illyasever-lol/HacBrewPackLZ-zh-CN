@@ -26,7 +26,7 @@ internal sealed class OptionRows(AppWindow window, IFormStore store, Action<Opti
 
     public int Height => _tops[^1];
 
-    private string HelpOf(OptionSpec option) => brief && option.Brief is { } few ? few : option.Help;
+    private string HelpOf(OptionSpec option) => brief && option.Brief is { } few ? few : store.HelpOf(option);
 
     /// <summary>Each option's control, by its flag without the dashes, for the tests.</summary>
     public IEnumerable<(string name, Widget widget)> Named => _rows.Select(r => (r.Option.Flag.TrimStart('-'), r.Controls[0]));

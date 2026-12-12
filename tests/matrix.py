@@ -504,6 +504,11 @@ def section_engine():
         report('dlcs: test titles generated', False, out[-300:])
     inputs = [os.path.join(d, n + '.nsp') for n in ('dlc_small', 'base', 'update', 'dlc')]
     compare(d, 'dlcs, a game and its DLC in one file', inputs, files=1)
+    # Named the same with each part of a name left out.
+    for flag in ('--noidinname', '--noversioninname', '--nodlccountinname', '--nolz4inname'):
+        compare(d, f'dlcs, a game and its DLC in one file, {flag}', inputs, flag, files=1)
+    # And with the version as the game shows it.
+    compare(d, 'dlcs, a game and its DLC in one file, --versioninname Readable', inputs, '--versioninname', 'Readable', files=1)
     compare(d, 'dlcs, each DLC in a file of its own, none left out', inputs, '--separatedlc', '--minsaving', '5', files=3)
     compare(d, 'dlcs, a merged file', [os.path.join(d, 'merged.nsp')], files=1)
     compare(d, 'dlcs, DLC without their game in one file', inputs[:1] + inputs[3:], files=1)
@@ -850,6 +855,140 @@ def section_batch():
     left = os.listdir(os.path.join(d, 'wrong')) if os.path.isdir(os.path.join(d, 'wrong')) else []
     report('an update on the wrong base fails its hash check and leaves no file', rc != 0 and 'hash check failed' in out and not left, out[-250:].replace('\n', ' ') if rc == 0 else '')
 
+    # Which of the two it is, where an update laid over its game fails its hash check (NcaFile.WhyMismatch), by both engines: a game made from
+    # other data, a game with a byte changed where its update reads it, an update with a byte changed in its own data, and a game cut down for
+    # another update. Only this tool's command line says what to do next. A game or an update in a solid NSZ or XCZ isn't read again to find
+    # out, as going back in one could mean decompressing it from its start, so it can say either.
+    shared = fresh('batch_cause')
+    run([sys.executable, '-I', os.path.join(S, 'make_patch_test.py'), KEYS, TOOL, T1, shared, 'shared'])
+    for kind in ('block', 'solid', 'xci', 'xcz', 'xcz-solid'):
+        run([sys.executable, os.path.join(S, 'make_game_files.py'), KEYS, os.path.join(shared, kind), kind, other] + ([update] if kind in ('block', 'solid') else []))
+
+    def other_game(name, romfs, *more):
+        path = os.path.join(shared, name)
+        run([TOOL, '-k', KEYS, '--exefsdir', os.path.join(T1, 'exefs'), '--romfsdir', romfs, '--logodir', os.path.join(T1, 'logo'),
+             '--controldir', os.path.join(T1, 'control'), '--nocompress', '--nosignncasig2', *more, '-o', path])
+        return path
+
+    # The wrong game with an earlier update in it (--titleversion is in hex), for update_v2.nsp, and two with the shared game's title ID: one
+    # smaller than the game its update was made for, and one as big as it.
+    other_v1 = other_game('other_base_v1.nsp', os.path.join(d, 'dlc_romfs'), '--titleversion', '10000')
+    shared_id = ('--titleid', '0100ABCD9ABC0000', '--titlename', 'Shared Pieces Test')
+    other_shared = other_game('other_shared.nsp', os.path.join(d, 'dlc_romfs'), *shared_id)
+    other_shared_big = other_game('other_shared_big.nsp', os.path.join(shared, 'romfs_new'), *shared_id)
+    wrong = 'but this update was made for a different copy of the game. This one is the original'
+    ends_early = 'past where it ends, so the update was made for a different copy of the game. This one is the original'
+    mixed, mixed_bad = os.path.join(shared, 'update_mixed.nsp'), os.path.join(shared, 'update_mixed_bad.nsp')
+    mixed_alone, update_gap = os.path.join(shared, 'update_mixed_alone.nsp'), os.path.join(shared, 'update_gap.nsp')
+    not_original = 'but this update was made for a different copy of the game. This one is v65536, not the original'
+    game_damaged = "The game's data there doesn't match its own hashes, so the game is damaged"
+    update_damaged = "The update's own data there doesn't match its hashes, so the update is damaged"
+    unsure = "doesn't belong to this base game"
+    get_update = 'Get the update made for this one.'
+    shared_base, shared_update = os.path.join(shared, 'base.nsp'), os.path.join(shared, 'update.nsp')
+    bad_base = flipped(shared_base, os.path.join(shared, 'bad_base.nsp'), 0.5)
+    bad_update = flipped(update, os.path.join(d, 'bad_update.nsp'), 0.5)
+    cases = (('an update on the wrong base', [other, update], wrong, get_update),
+             ('an update on the wrong base in a block NSZ', [os.path.join(shared, 'block', 'other_base.nsz'), update], wrong, get_update),
+             ('an update on the wrong base in a solid NSZ', [os.path.join(shared, 'solid', 'other_base.nsz'), update], (wrong, unsure), ''),
+             ('an update on the wrong base in an XCI', [os.path.join(shared, 'xci', 'out.xci'), update], wrong, get_update),
+             ('an update on the wrong base in a block XCZ', [os.path.join(shared, 'xcz', 'out.xcz'), update], wrong, get_update),
+             ('an update on the wrong base in a solid XCZ', [os.path.join(shared, 'xcz-solid', 'out.xcz'), update], (wrong, unsure), ''),
+             ('an update in a block NSZ on the wrong base', [other, os.path.join(shared, 'block', 'update.nsz')], wrong, get_update),
+             ('an update in a solid NSZ on the wrong base', [other, os.path.join(shared, 'solid', 'update.nsz')], (wrong, unsure), ''),
+             ('an update on the wrong base with an earlier update in it', [other_v1, os.path.join(d, 'update_v2.nsp')], not_original,
+              "Give the original game, or the earlier update's file too."),
+             ('an update with nothing of its own on the wrong base', [other_shared, os.path.join(shared, 'update_same.nsp')], wrong, get_update),
+             ('an update on a wrong game smaller than its own', [other_shared, shared_update], ends_early, get_update),
+             # A block that's part the game's data and part the update's own is settled by blocks of only the game's data.
+             ("an update damaged in a block that's part the game's data", [shared_base, mixed_bad], update_damaged, 'Download the update again.'),
+             ("an update with a block that's part the game's data, on the wrong game", [other_shared_big, mixed], wrong, get_update),
+             # With no block of only the game's data to compare, it can't tell.
+             ("an update whose only block from the game is part the game's data, on the wrong game", [other_shared_big, mixed_alone], unsure, ''),
+             # A table that leaves out the start of the section stops the update's own read there, before any hash check, and the update
+             # is damaged.
+             ("an update whose table leaves out the start of the section", [shared_base, update_gap], "isn't covered by the update's table", 'Download the update again.'),
+             ('a game damaged where its update reads it', [bad_base, shared_update], game_damaged, 'Dump or download the game again.'),
+             ('an update damaged in its own data', [base, bad_update], update_damaged, 'Download the update again.'),
+             ('a game cut down for another update', [os.path.join(shared, 'base_sparse.nsp'), os.path.join(shared, 'update_same.nsp')],
+              "The update needs a part of the original game that the cut-down game doesn't have", ''),
+             # Two things wrong at once: it says one of them, never the cause that isn't there.
+             ('a game and its update both damaged', [bad_base, flipped(shared_update, os.path.join(shared, 'bad_update.nsp'), 0.5)],
+              (game_damaged, update_damaged), ''),
+             ('a damaged update on the wrong base', [other, bad_update], (wrong, update_damaged), ''),
+             ('a damaged game that is the wrong one too', [flipped(other, os.path.join(shared, 'bad_other.nsp'), 0.5), update], (wrong, game_damaged), ''),
+             # A game file that ends part of the way is found damaged before anything is read over it.
+             ('a game file cut short', [cut_short(shared_base, os.path.join(shared, 'cut.nsp'), 0.5), shared_update], 'has a damaged NSP entry', ''))
+    for engine, tool in (('this tool', TOOL), ('the Switch engine', os.environ.get('HBPTOOL'))):
+        for i, (name, files, says, next_step) in enumerate(cases):
+            target = os.path.join(d, f'cause{i}_{engine[-6:]}')
+            rc, out = run([tool, 'convert', '-k', KEYS, *files, '--nspdir', target]) if tool else (1, 'no HBPTOOL')
+            left = os.listdir(target) if os.path.isdir(target) else []
+            said = any(x in out for x in (says if isinstance(says, tuple) else (says,))) and (tool != TOOL or next_step in out)
+            report(f'{name} says so and leaves no file, by {engine}', rc != 0 and said and not left and 'Unhandled' not in out, out[-300:].replace('\n', ' '))
+        for which, update_file in (('', mixed), (', and nothing else of it', mixed_alone)):
+            target = os.path.join(d, f'cause_mixed{len(which)}_{engine[-6:]}')
+            rc, out = run([tool, 'convert', '-k', KEYS, shared_base, update_file, '--nspdir', target]) if tool else (1, 'no HBPTOOL')
+            left = os.listdir(target) if os.path.isdir(target) else []
+            report(f"an update with a block that's part the game's data{which} converts with its game, by {engine}", rc == 0 and len(left) == 1,
+                   out[-300:].replace('\n', ' '))
+        # Two games in one job, each wrong in its own way, each with its own cause.
+        target = os.path.join(d, f'cause_two_{engine[-6:]}')
+        rc, out = run([tool, 'convert', '-k', KEYS, bad_base, shared_update, other, update, '--nspdir', target]) if tool else (1, 'no HBPTOOL')
+        left = os.listdir(target) if os.path.isdir(target) else []
+        report(f'two games in one job each say their own cause, by {engine}', rc != 0 and game_damaged in out and wrong in out and not left,
+               out[-400:].replace('\n', ' '))
+    # An update damaged in many blocks: both engines name the first of them, so they work out the cause from the same block. The PC checks
+    # blocks side by side and used to name whichever it finished last.
+    many = flipped_blocks(update, os.path.join(d, 'bad_update_many.nsp'), 0.3, 0.8)
+    named = {}
+    for engine, tool in (('this tool', TOOL), ('the Switch engine', os.environ.get('HBPTOOL'))):
+        rc, out = run([tool, 'convert', '-k', KEYS, base, many, '--nspdir', os.path.join(d, 'many_' + engine[-6:])]) if tool else (1, '')
+        found = re.search(r'hash check failed at offset (0x[0-9a-f]+)', out)
+        named[engine] = found.group(1) if found else None
+    report('an update damaged in many blocks names the same, first, block on both engines', None not in named.values() and len(set(named.values())) == 1,
+           str(named))
+    # The PC stand-in for the console running out of memory, or its card turning down reads, while working out the cause: it says it could be
+    # either, rather than the memory or the card for the game's own error. The card turns down every read from the Nth on, and the first N
+    # where the update's own read gets through is where it turns down the cause check's.
+    hbptool = os.environ.get('HBPTOOL')
+
+    def by_console(name, env):
+        target = os.path.join(d, 'console_' + name)
+        rc, out = run([hbptool, 'convert', '-k', KEYS, other_shared_big, shared_update, '--nspdir', target], env=env) if hbptool else (1, 'no HBPTOOL')
+        return rc, out, os.listdir(target) if os.path.isdir(target) else []
+
+    rc, out, left = by_console('memory', {'HBP_TEST_CAUSE_NO_MEMORY': '1'})
+    report('memory running out while working out the cause says it could be either, by the Switch engine', rc != 0 and unsure in out and not left,
+           out[-300:].replace('\n', ' '))
+
+    def refused_from(n):
+        rc, out, left = by_console(f'refused{n}', {'HBP_TEST_REFUSE_READS': f'{os.path.basename(other_shared_big)}|{n}'})
+        return ('refused' if '2001-0106' in out else 'unsure' if unsure in out else 'cause' if wrong in out else 'other'), left, out
+
+    first, last = 0, 1 << 17
+    while last - first > 1:
+        middle = (first + last) // 2
+        first, last = (middle, last) if refused_from(middle)[0] == 'refused' else (first, middle)
+    kind, left, out = refused_from(last)
+    report(f'the card turning down a read while working out the cause says it could be either, by the Switch engine ({last} reads first)',
+           kind == 'unsure' and not left, out[-300:].replace('\n', ' '))
+    report('and with the card answering, it says the cause', refused_from(1 << 17)[0] == 'cause')
+    # A copy this tool made, damaged where its update reads it, given with the update: the game is damaged, rather than lacking parts of the
+    # original game. Trying it as stored used to read past the copy's end, which stopped this tool altogether.
+    rc, out = run([TOOL, 'convert', '-k', KEYS, os.path.join(shared, 'base.nsp'), '--nspdir', os.path.join(shared, 'copy')])
+    copies = [os.path.join(shared, 'copy', n) for n in os.listdir(os.path.join(shared, 'copy'))] if rc == 0 else []
+    if len(copies) == 1:
+        bad_copy = flipped(copies[0], os.path.join(shared, 'bad_copy.nsp'), 0.5)
+        for engine, tool in (('this tool', TOOL), ('the Switch engine', os.environ.get('HBPTOOL'))):
+            rc, out = run([tool, 'convert', '-k', KEYS, bad_copy, os.path.join(shared, 'update.nsp'), '--nspdir', os.path.join(shared, 'out_' + engine[-6:])]) \
+                if tool else (1, 'no HBPTOOL')
+            report(f'a damaged copy with its update says the game is damaged, by {engine}',
+                   'so the game is damaged' in out and 'needs parts of the original game' not in out and 'Unhandled' not in out, out[-300:].replace('\n', ' '))
+    else:
+        report('a copy of the shared game to damage', False, out[-300:])
+    shutil.rmtree(shared, ignore_errors=True)
+
     dlc = os.path.join(d, 'dlc.nsp')
     rc, out = run([TOOL, 'convert', '-k', KEYS, dlc, '--nspdir', os.path.join(d, 'dlc_out'), '--verify'])
     names = os.listdir(os.path.join(d, 'dlc_out')) if rc == 0 else []
@@ -874,6 +1013,45 @@ def section_batch():
     rc, out = run([TOOL, 'convert', '-k', KEYS, folder])
     made2 = sorted(n for _, _, ns in os.walk(folder) for n in ns if '[LZ4]' in n)
     report('running it again ignores its own output', rc == 0 and made == made2 and 'already compressed' in out, out[-300:] if rc else '')
+    # Its DLC follows the copy, so analyze reads none of it either, as convert leaves it.
+    copy_with_dlc = [os.path.join(p, n) for p, _, ns in os.walk(folder) for n in ns if '[LZ4]' in n]
+    rc, out = run([TOOL, 'analyze', '-k', KEYS, *copy_with_dlc])
+    report('analyze reads nothing of a copy at the chosen level with its DLC, as convert leaves it',
+           rc == 0 and len(copy_with_dlc) == 1 and 'Sampling' not in out and 'Not sure' not in out and 'Left out' in out, out[-400:])
+
+    # A copy whose mark says an older version made it is analyzed and judged as any game is: made again, or left out as not worth it.
+    older = os.path.join(d, 'older')
+    rc, out = run([TOOL, 'convert', '-k', KEYS, base, update, '--nspdir', older, '--nosignncasig2'], env=dict(os.environ, HBP_TEST_MADE_BY='1.4.3'))
+    copies = [os.path.join(older, n) for n in os.listdir(older)] if rc == 0 and os.path.isdir(older) else []
+    # With no minimum, as the command line starts, and with one. Made by today's code, it saves nothing, so it isn't written again.
+    for minimum in ('off', '5'):
+        again = os.path.join(d, 'older_again_' + minimum)
+        rc, out = run([TOOL, 'convert', '-k', KEYS, *copies, '--nspdir', again, '--minsaving', minimum, '--nosignncasig2']) if copies else (1, out)
+        remade = os.listdir(again) if os.path.isdir(again) else []
+        report(f'running again on a copy marked as made by an older version analyzes it, minimum {minimum}',
+               rc == 0 and len(copies) == 1 and 'already compressed' not in out and 'Left out: ' in out and not remade, out[-400:])
+
+    # A copy whose mark names another game, as an edited one's can: the mark says nothing about this game, which is analyzed, never taken as
+    # already compressed.
+    foreign = os.path.join(d, 'foreign')
+    rc, out = run([TOOL, 'convert', '-k', KEYS, base, update, '--nspdir', foreign, '--nosignncasig2'], env=dict(os.environ, HBP_TEST_MARK_FOR='0100ABCD56780000'))
+    copies = [os.path.join(foreign, n) for n in os.listdir(foreign)] if rc == 0 and os.path.isdir(foreign) else []
+    rc, out = run([TOOL, 'extract', '-k', KEYS, *copies, '--outdir', os.path.join(d, 'foreign_x')]) if len(copies) == 1 else (1, out)
+    marks = [os.path.join(p, n) for p, _, ns in os.walk(os.path.join(d, 'foreign_x')) for n in ns if n == 'hacbrewpacklz_copy.txt']
+    names = len(marks) == 1 and 'for 0100ABCD56780000 ' in open(marks[0], encoding='ascii').read()
+    rc, out = run([TOOL, 'convert', '-k', KEYS, *copies, '--nspdir', os.path.join(d, 'foreign_again'), '--nosignncasig2']) if copies else (1, out)
+    report('a copy whose mark names another game is analyzed, never taken as already compressed',
+           names and rc == 0 and 'already compressed' not in out and 'Left out: ' in out, f'mark found {len(marks)}, names the other game {names}; {out[-400:]}')
+
+    # A game its developer or another tool compressed, which its headers say, is left out: made again, its updates would need the original.
+    developer = os.path.join(d, 'developer')
+    rc, out = run([TOOL, '-k', KEYS, '--exefsdir', os.path.join(T1, 'exefs'), '--romfsdir', os.path.join(T1, 'romfs'), '--logodir', os.path.join(T1, 'logo'),
+                   '--controldir', os.path.join(T1, 'control'), '--keygeneration', '3', '--nosignncasig2', '--nspdir', developer])
+    built = [os.path.join(developer, n) for n in os.listdir(developer)] if rc == 0 and os.path.isdir(developer) else []
+    rc, out = run([TOOL, 'convert', '-k', KEYS, *built, '--nspdir', os.path.join(d, 'developer_again'), '--nosignncasig2']) if built else (1, out)
+    report('a game its developer compressed is left out, as its updates would then need the original game',
+           rc == 0 and len(built) == 1 and 'Left out: its updates would then need the original game' in out and not os.path.isdir(os.path.join(d, 'developer_again')),
+           out[-400:])
 
     rc, out = run([TOOL, base, update, '-k', KEYS, '--nspdir', os.path.join(d, 'drop')])
     made = os.listdir(os.path.join(d, 'drop')) if rc == 0 else []
@@ -940,6 +1118,14 @@ def section_batch():
     report('dlcs: a merged file comes out as one file with all its DLC', ok, f'{one} {detail}')
     rc, out, three = made('merged_apart', '--separatedlc', inputs=(merged,))
     report('dlcs: and with --separatedlc as three', rc == 0 and len(three) == 3, f'{three} {out[-300:]}')
+
+    # With --separatedlc, this tool's copies of a game and its DLC given with a newer update: the game is made again with it, and the DLC's copy
+    # stays as it is, with no second file of it.
+    rc, out, first = made('separate', '--separatedlc', inputs=(base, update, dlc))
+    rc, out, again = made('separate', '--separatedlc', inputs=(*first, os.path.join(d, 'update_v2.nsp'))) if rc == 0 and len(first) == 2 else (1, out, [])
+    dlc_files = [p for p in again if os.path.basename(p).startswith('dlc')]
+    report("dlcs: with --separatedlc, a newer update makes the game again and leaves this tool's DLC copy as it is",
+           rc == 0 and len(again) == 3 and len(dlc_files) == 1, f'{[os.path.basename(p) for p in again]} {out[-300:]}')
 
     # DLC without their game go together into one file, named as the one with the lowest title ID would be on its own. The smaller is given
     # first, so the order comes from the title IDs. With --separatedlc, each gets a file.
@@ -1052,6 +1238,15 @@ def section_batch():
     rc, out, alone = made('room_alone', '--nocompress', inputs=(base, update), env={'HACBREWPACKLZ_TEST_FREE_SPACE': str(free)})
     report('dlcs: and the game alone fits', rc == 0 and len(alone) == 1, out[-300:])
 
+    # A disk that fills while the file is written, as when a copy comes to more than its estimate: it stops with 64 MB still free, says so and
+    # leaves no part file behind. The free figure goes down as the file grows.
+    game = needs(base, update)
+    rc, out, left = made('room_while', '--nocompress', inputs=(base, update), env={'HACBREWPACKLZ_TEST_FREE_WHILE_WRITING': str((64 << 20) + game // 2)})
+    report("dlcs: a disk filling while the file is written stops it with 64 MB still free, says so, and leaves nothing behind",
+           rc != 0 and "There isn't enough room on" in out and 'has to stay free there' in out and not left, f'{left} {out[-300:]}')
+    rc, out, left = made('room_while_fits', '--nocompress', inputs=(base, update), env={'HACBREWPACKLZ_TEST_FREE_WHILE_WRITING': str((64 << 20) + game + (16 << 20))})
+    report('dlcs: with room for all of it and 64 MB, it is written', rc == 0 and len(left) == 1, out[-300:])
+
     # A damaged DLC stops the game's file too, and the error under the game names the DLC.
     bad = os.path.join(d, 'damaged', 'dlc.nsp')
     os.makedirs(os.path.dirname(bad))
@@ -1144,6 +1339,35 @@ def write(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, 'wb') as f:
         f.write(data)
+
+
+def flipped(source, path, fraction):
+    """A copy of an NSP with one byte changed, a fraction of the way into its largest file."""
+    data = bytearray(open(source, 'rb').read())
+    count, strings = struct.unpack_from('<II', data, 4)
+    size, offset = max(struct.unpack_from('<QQ', data, 0x10 + i * 0x18)[::-1] for i in range(count))
+    data[0x10 + count * 0x18 + strings + offset + int(size * fraction)] ^= 0xFF
+    write(path, data)
+    return path
+
+
+def flipped_blocks(source, path, start, end):
+    """A copy of an NSP with a byte changed in every 16 KB block between two fractions of its largest file."""
+    data = bytearray(open(source, 'rb').read())
+    count, strings = struct.unpack_from('<II', data, 4)
+    size, offset = max(struct.unpack_from('<QQ', data, 0x10 + i * 0x18)[::-1] for i in range(count))
+    at = 0x10 + count * 0x18 + strings + offset
+    for p in range(at + int(size * start), at + int(size * end), 0x4000):
+        data[p] ^= 0xFF
+    write(path, data)
+    return path
+
+
+def cut_short(source, path, fraction):
+    """A copy of a file that ends a fraction of the way in, as a copy that stopped part of the way does."""
+    with open(source, 'rb') as f:
+        write(path, f.read(int(os.path.getsize(source) * fraction)))
+    return path
 
 
 def section_edges():
@@ -1242,7 +1466,72 @@ def section_diff():
         ('no romfs', ['--noromfs'], []),
         ('custom key area key', ['--keyareakey', '00112233445566778899AABBCCDDEEFF'], []),
     ]
-    for name, args, _ in scenarios:
+    keys = {}
+    for line in open(KEYS, encoding='ascii', errors='ignore'):
+        if '=' in line:
+            k, v = line.split('=', 1)
+            keys[k.strip().lower()] = v.strip()
+    hk = bytes.fromhex(keys['header_key'])
+
+    def xts(data):
+        out = bytearray()
+        for i in range(0, len(data), 0x200):
+            dec = Cipher(algorithms.AES(hk), modes.XTS((i // 0x200).to_bytes(16, 'big'))).decryptor()
+            out += dec.update(data[i:i + 0x200]) + dec.finalize()
+        return bytes(out)
+
+    def contents(path, others=None):
+        """What an NCA holds whatever its sections' places: a hash of its header with each place counted from the first section, and of
+        each section's decrypted bytes. With where its first section starts, whether everything between the header and it is zeros, and
+        the hash the content meta knows it by. Given the others by those hashes, a meta NCA's records name each by what it holds and its
+        size from its first section, as their IDs and sizes follow from where their sections start, and so do the hashes over the records."""
+        raw = open(path, 'rb').read()
+        h = bytearray(xts(raw[:0xC00]))
+        used = [i for i in range(4) if struct.unpack_from('<II', h, 0x240 + i * 0x10) != (0, 0)]
+        first = min(struct.unpack_from('<I', h, 0x240 + i * 0x10)[0] for i in used) * 0x200
+        generation = max(max(h[0x206], h[0x220]) - 1, 0)
+        kaek = bytes.fromhex(keys[f'key_area_key_application_{generation:02x}'])
+        key = Cipher(algorithms.AES(kaek), modes.ECB()).decryptor().update(bytes(h[0x320:0x330]))
+        sections = b''
+        for i in used:
+            st, en = (x * 0x200 for x in struct.unpack_from('<II', h, 0x240 + i * 0x10))
+            fs = h[0x400 + i * 0x200:0x600 + i * 0x200]
+            data = raw[st:en]
+            if fs[4] == 3:
+                counter = struct.unpack_from('<Q', fs, 0x140)[0].to_bytes(8, 'big') + (st >> 4).to_bytes(8, 'big')
+                data = Cipher(algorithms.AES(key), modes.CTR(counter)).decryptor().update(data)
+            if h[0x205] == 1 and others is not None:
+                # The content meta's one file, past the hash table, with each record's hash, ID and size taken out and named as above.
+                pfs = bytearray(data[struct.unpack_from('<Q', fs, 0x40)[0]:][:struct.unpack_from('<Q', fs, 0x48)[0]])
+                # The hashes over it, left out of what's compared, have to fit it.
+                block, hashes = struct.unpack_from('<I', fs, 0x28)[0], data[struct.unpack_from('<Q', fs, 0x30)[0]:][:struct.unpack_from('<Q', fs, 0x38)[0]]
+                fits = (hashlib.sha256(bytes(fs)).digest() == h[0x280 + i * 0x20:0x2A0 + i * 0x20] and hashlib.sha256(hashes).digest() == fs[0x08:0x28]
+                        and hashes == b''.join(hashlib.sha256(pfs[o:o + block]).digest() for o in range(0, len(pfs), block)))
+                count, table = struct.unpack_from('<II', pfs, 4)
+                cnmt = 0x10 + count * 0x18 + table + struct.unpack_from('<Q', pfs, 0x10)[0]
+                records = cnmt + 0x20 + struct.unpack_from('<H', pfs, cnmt + 0xE)[0]
+                named = b''
+                for r in range(records, records + struct.unpack_from('<H', pfs, cnmt + 0x10)[0] * 0x38, 0x38):
+                    held, start = others.get(bytes(pfs[r:r + 0x20]), (b'none of them', 0))
+                    if pfs[r + 0x20:r + 0x30] != pfs[r:r + 0x10]:
+                        held = b'an ID that is not its hash'
+                    named += held + (int.from_bytes(pfs[r + 0x30:r + 0x36], 'little') - start).to_bytes(8, 'little', signed=True)
+                    pfs[r:r + 0x36] = bytes(0x36)
+                data = bytes(pfs) + named + (b'' if fits else b'hashes that do not fit')
+                h[0x280 + i * 0x20:0x2A0 + i * 0x20] = bytes(0x20)
+                h[0x408 + i * 0x200:0x428 + i * 0x200] = bytes(0x20)
+            sections += hashlib.sha256(data).digest()
+            struct.pack_into('<II', h, 0x240 + i * 0x10, (st - first) // 0x200, (en - first) // 0x200)
+        struct.pack_into('<Q', h, 0x208, struct.unpack_from('<Q', h, 0x208)[0] - first)
+        return hashlib.sha256(bytes(h)).digest() + sections, first, not any(raw[0xC00:first]), hashlib.sha256(raw).digest()
+
+    def held_in(folder, names):
+        """What each NCA in the folder holds, as contents() says, with the content meta naming the others by what they hold."""
+        paths = [os.path.join(folder, f) for f in names]
+        others = {digest: (held, first) for held, first, _, digest in map(contents, paths)}
+        return [contents(p, others) for p in paths]
+
+    for index, (name, args, _) in enumerate(scenarios):
         d = fresh('diff_' + name.split()[0] + str(abs(hash(name)) % 1000))
         a, b = os.path.join(d, 'hbp'), os.path.join(d, 'mine')
         copy_title(a)
@@ -1256,10 +1545,24 @@ def section_diff():
         after = (sha(os.path.join(b, 'exefs', 'main.npdm')), sha(os.path.join(b, 'control', 'control.nacp')))
         hn = sorted(os.listdir(os.path.join(a, 'hacbrewpack_nca'))) if rc1 == 0 else []
         mn = sorted(os.listdir(os.path.join(b, 'hacbrewpack_nca'))) if rc2 == 0 else []
-        same_bytes = hn == mn and all(sha(os.path.join(a, 'hacbrewpack_nca', f)) == sha(os.path.join(b, 'hacbrewpack_nca', f)) for f in hn)
-        report(f'identical to hacbrewpack: {name}', rc1 == 0 and rc2 == 0 and same_bytes and hn != [], f'{len(hn)} NCAs')
-        if not same_bytes:
-            print('   hbp', hn, '\n   mine', mn, out1[-300:], out2[-300:])
+        # hacBrewPack starts the first section at 0xC00, and this tool at 0x4000, as Nintendo does: the rest is the same.
+        theirs = sorted(held for held, _, _, _ in held_in(os.path.join(a, 'hacbrewpack_nca'), hn))
+        mine = held_in(os.path.join(b, 'hacbrewpack_nca'), mn)
+        same = hn != [] and len(hn) == len(mn) and theirs == sorted(held for held, _, _, _ in mine)
+        laid_out = all(first == 0x4000 and zeros for _, first, zeros, _ in mine)
+        report(f'same headers and sections as hacbrewpack, each first section at 0x4000 after zeros: {name}', rc1 == 0 and rc2 == 0 and same and laid_out,
+               f'{len(hn)} NCAs')
+        if not (same and laid_out):
+            print(f'   {len(hn)} from hacbrewpack, {len(mn)} made, {sum(held in theirs for held, _, _, _ in mine)} the same, first sections at',
+                  [hex(first) for _, first, _, _ in mine], out1[-300:], out2[-300:])
+        if index == 0 and mn:
+            # One byte changed in the program's first section, and it has to show.
+            changed = os.path.join(d, 'changed.nca')
+            program = max(mn, key=lambda f: os.path.getsize(os.path.join(b, 'hacbrewpack_nca', f)))
+            raw = bytearray(open(os.path.join(b, 'hacbrewpack_nca', program), 'rb').read())
+            raw[0x4000] ^= 1
+            write(changed, bytes(raw))
+            report('a byte changed in a section makes it differ from hacbrewpack', contents(changed)[0] not in theirs)
         report(f'input untouched: {name}', before == after)
         shutil.rmtree(d, ignore_errors=True)
 
@@ -1274,20 +1577,6 @@ def section_diff():
     before = sha(os.path.join(b, 'exefs', 'main.npdm'))
     rc2, out2 = run([TOOL, '-k', KEYS] + args, cwd=b)
     report('signed build: original main.npdm untouched', before == sha(os.path.join(b, 'exefs', 'main.npdm')))
-
-    keys = {}
-    for line in open(KEYS, encoding='ascii', errors='ignore'):
-        if '=' in line:
-            k, v = line.split('=', 1)
-            keys[k.strip().lower()] = v.strip()
-    hk = bytes.fromhex(keys['header_key'])
-
-    def xts(data):
-        out = bytearray()
-        for i in range(0, len(data), 0x200):
-            dec = Cipher(algorithms.AES(hk), modes.XTS((i // 0x200).to_bytes(16, 'big'))).decryptor()
-            out += dec.update(data[i:i + 0x200]) + dec.finalize()
-        return bytes(out)
 
     def program_nca(root):
         ncas = os.path.join(root, 'hacbrewpack_nca')
@@ -1423,9 +1712,10 @@ def without_tickets(path, keep=lambda name: not name.endswith(('.tik', '.cert'))
 
 def section_names():
     """What's saved never goes over a file that's there: converted where something has the name it would get, such as an original game named
-    the way this names what it makes, a game comes out as "... (2).nsp", then "... (3).nsp", and what was there stays as it was."""
+    the way this names what it makes, a game comes out as "... (2).nsp", then "... (3).nsp", and what was there stays as it was. A game's
+    name says how many DLC its file holds, and each part after the game's name can be left out."""
     d = fresh('names')
-    rc, out = run([sys.executable, '-I', os.path.join(S, 'make_patch_test.py'), KEYS, TOOL, T1, d, 'plain'])
+    rc, out = run([sys.executable, '-I', os.path.join(S, 'make_patch_test.py'), KEYS, TOOL, T1, d, 'dlcs'])
     if rc != 0:
         report('names: test title generated', False, out[-300:])
         return
@@ -1450,6 +1740,40 @@ def section_names():
     report("names: and again, as '... (3).nsp'", rc == 0 and third == sorted([first[0], stem + ' (2).nsp', stem + ' (3).nsp']), str(third))
     with open(taken, 'rb') as f:
         report('names: and the file that was there is as it was', f.read() == b"somebody else's file")
+
+    games = [os.path.join(d, n + '.nsp') for n in ('base', 'update', 'dlc', 'dlc_small', 'dlc_small2')]
+
+    def named(*flags):
+        made = os.path.join(d, 'named')
+        shutil.rmtree(made, ignore_errors=True)
+        rc, out = run([TOOL, 'convert', '-k', KEYS, *games, '--nspdir', made, '--nosignncasig2', *flags])
+        return sorted(os.listdir(made)) if rc == 0 and os.path.isdir(made) else out[-300:]
+
+    got = named()
+    report('names: a game with three DLC in its file says so', got == ['LZ Test [0100ABCD12340000][v65536][3DLC][LZ4].nsp'], str(got))
+    for flag, wanted in (('--noidinname', 'LZ Test [v65536][3DLC][LZ4].nsp'), ('--noversioninname', 'LZ Test [0100ABCD12340000][3DLC][LZ4].nsp'),
+                         ('--nodlccountinname', 'LZ Test [0100ABCD12340000][v65536][LZ4].nsp'), ('--nolz4inname', 'LZ Test [0100ABCD12340000][v65536][3DLC].nsp')):
+        got = named(flag)
+        report(f'names: {flag} leaves that part out', got == [wanted], str(got))
+    got = named('--noidinname', '--noversioninname', '--nodlccountinname', '--nolz4inname')
+    report('names: and with all four, it is the game name alone', got == ['LZ Test.nsp'], str(got))
+    # The version as a choice: Readable gives the one the game shows, Number today's, and Off none, in any case.
+    for choice, wanted in (('Readable', 'LZ Test [0100ABCD12340000][v1.0.0][3DLC][LZ4].nsp'), ('number', 'LZ Test [0100ABCD12340000][v65536][3DLC][LZ4].nsp'),
+                           ('OFF', 'LZ Test [0100ABCD12340000][3DLC][LZ4].nsp')):
+        got = named('--versioninname', choice)
+        report(f'names: --versioninname {choice} gives {wanted}', got == [wanted], str(got))
+
+    # A game called Con with all four left out keeps its title ID, as Windows takes Con.nsp for a device. Both engines name it so.
+    con = os.path.join(d, 'built Con')
+    rc, out = run([TOOL, '-k', KEYS, '--exefsdir', os.path.join(T1, 'exefs'), '--romfsdir', os.path.join(T1, 'romfs'), '--logodir', os.path.join(T1, 'logo'),
+                   '--controldir', os.path.join(T1, 'control'), '--titlename', 'Con', '--nocompress', '--nosignncasig2', '--nspdir', con])
+    built = [os.path.join(con, n) for n in os.listdir(con)] if rc == 0 and os.path.isdir(con) else []
+    for engine, tool in (('this tool', TOOL), ('the Switch engine', os.environ.get('HBPTOOL'))):
+        made = os.path.join(d, 'Con by ' + engine)
+        rc, out = run([tool, 'convert', '-k', KEYS, *built, '--nspdir', made, '--nosignncasig2', '--noidinname', '--noversioninname', '--nodlccountinname', '--nolz4inname']) \
+            if len(built) == 1 and tool else (1, out)
+        got = sorted(os.listdir(made)) if rc == 0 and os.path.isdir(made) else out[-300:]
+        report(f'names: a game called Con with all four left out keeps its title ID, by {engine}', got == ['Con [0100ABCD12340000].nsp'], str(got))
     shutil.rmtree(d, ignore_errors=True)
 
 
@@ -1555,6 +1879,47 @@ def section_folders():
            str(made))
     rc, out = run([TOOL, 'extract', '-k', KEYS, games, '--outdir', os.path.join(d, 'x2')])
     report("folders: extracting leaves a game folder out, as it's extracted already", 'extracted already' in out and not os.path.isdir(os.path.join(d, 'x2')), out[-300:])
+
+    # A copy this tool made, extracted, has its mark in its control folder. Built again by either engine, the new file has none, as the mark
+    # would say what the copy was made at, and the two make the same bytes. What a build comes to, worked out first, leaves it out too.
+    engine = os.environ.get('HBPTOOL')
+    copy = os.path.join(d, 'copy')
+    rc, out = run([TOOL, 'convert', '-k', KEYS, base, '--nspdir', copy, '--nosignncasig2'])
+    copies = [os.path.join(copy, f) for f in os.listdir(copy)] if rc == 0 and os.path.isdir(copy) else []
+    from_copy = os.path.join(d, 'from copy')
+    rc, out = run([TOOL, 'extract', '-k', KEYS, *copies, '--outdir', from_copy]) if len(copies) == 1 else (1, out)
+    extracted = [os.path.join(from_copy, f) for f in os.listdir(from_copy)] if rc == 0 and os.path.isdir(from_copy) else []
+    marked = len(extracted) == 1 and os.path.exists(os.path.join(extracted[0], 'control', 'hacbrewpacklz_copy.txt'))
+    report('folders: a copy extracted has its mark in its control folder', marked, out[-300:])
+    if marked:
+        folder = extracted[0]
+        parts = ['--exefsdir', os.path.join(folder, 'exefs'), '--controldir', os.path.join(folder, 'control')]
+        for part, flag, absent in (('romfs', '--romfsdir', '--noromfs'), ('logo', '--logodir', '--nologo'), ('htmldoc', '--htmldocdir', None), ('legalinfo', '--legalinfodir', None)):
+            if os.path.isdir(os.path.join(folder, part)):
+                parts += [flag, os.path.join(folder, part)]
+            elif absent:
+                parts.append(absent)
+        cs, cpp = os.path.join(d, 'rebuilt cs'), os.path.join(d, 'rebuilt cpp')
+        os.makedirs(cs)
+        rc1, out1 = run([TOOL, '-k', KEYS, *parts, '-o', os.path.join(cs, 'x.nsp'), '--nosignncasig2'])
+        rc2, out2 = run([engine, 'build', '-k', KEYS, '--nspdir', cpp, '--nosignncasig2', folder]) if engine else (1, 'no HBPTOOL')
+        built = [os.path.join(p, f) for p in (cs, cpp) if os.path.isdir(p) for f in os.listdir(p)]
+        left = []
+        for i, nsp in enumerate(built):
+            x = os.path.join(d, f'rebuilt x{i}')
+            rc, _ = run([TOOL, 'extract', '-k', KEYS, nsp, '--outdir', x])
+            roots = os.listdir(x) if rc == 0 and os.path.isdir(x) else []
+            left.append(len(roots) != 1 or os.path.exists(os.path.join(x, roots[0], 'control', 'hacbrewpacklz_copy.txt')))
+        same = len(built) == 2 and open(built[0], 'rb').read() == open(built[1], 'rb').read()
+        report('folders: built again by either engine, a copy extracted has no mark, and the two make the same bytes',
+               rc1 == 0 and rc2 == 0 and len(built) == 2 and not any(left) and same, f'{[os.path.basename(b) for b in built]} marks left {left} same {same} {out1[-200:]} {out2[-200:]}')
+        plain = os.path.join(cs, 'plain.nsp')
+        rc, out = run([TOOL, '-k', KEYS, *parts, '-o', plain, '--nosignncasig2', '--nocompress'])
+        rc1, out1 = run([TOOL, 'analyze', '-k', KEYS, *parts, '--nocompress'])
+        rc2, out2 = run([engine, 'estimatebuild', '-k', KEYS, '--nocompress', folder]) if engine else (1, 'no HBPTOOL')
+        sizes = re.findall(r'In bytes:\s+(\d+) \+/- 0', out1) + re.findall(r'In bytes:\s+(\d+) \+/- 0', out2)
+        report("folders: and what both engines say such a build comes to is what it comes to", rc == 0 and len(sizes) == 2 and set(sizes) == {str(os.path.getsize(plain))},
+               f'{sizes} {os.path.getsize(plain) if os.path.exists(plain) else None} {out2[-200:]}')
     shutil.rmtree(d, ignore_errors=True)
 
 
@@ -1584,10 +1949,16 @@ def section_copies():
         folders = [os.path.join(target, f) for f in os.listdir(target)] if rc == 0 and os.path.isdir(target) else []
         return tree_hashes(os.path.join(folders[0], 'romfs')) if len(folders) == 1 else None
 
+    # A game made one with its update keeps only the parts of the original game that update reads, and a later update can read others: said
+    # once before the job, and never for a job with no game made one with its update.
+    later = 'A later update may need the original game: keep its file.'
     copy, out = made('copy', [base])
     report('copies: a compressed copy of the game alone', copy is not None, out[-300:])
+    report('copies: which says nothing about a later update needing the original game', later not in out, out[-300:])
     merged, out = made('merged', [base, update])
     report('copies: and one with its update made part of it', merged is not None, out[-300:])
+    report('copies: which says once, before the game, that a later update may need the original game',
+           out.count(later) == 1 and out.find(later) < out.find('[1/1]'), out[:500])
     if not copy or not merged:
         return
 

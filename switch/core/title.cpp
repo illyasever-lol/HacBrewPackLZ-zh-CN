@@ -560,15 +560,15 @@ void readNameAndIcon(NcaFile& nca, TitleSummary& out) {
         out.icon.resize((size_t)best->size);
         image->read(best->offset, out.icon.data(), out.icon.size());
     }
-    // What a copy this tool made says about what the game came to before.
+    // What a copy this tool made says about itself, unless it names another game.
     for (auto& file : archive.files) {
         if (file.path != CopyMark::FileName || file.size > 4096)
             continue;
         Bytes data((size_t)file.size);
         image->read(file.offset, data.data(), data.size());
         CopyMark mark;
-        if (CopyMark::parse(data, mark))
-            out.originalBytes = mark.originalBytes;
+        if (CopyMark::parseFor(data, out.titleId, mark))
+            out.mark = mark;
     }
 }
 
@@ -601,6 +601,8 @@ std::vector<TitleSummary> TitleSet::summarize() {
                     if (record.type == Cnmt::ContentTypeProgram && item->meta.type == Cnmt::MetaApplication)
                         summary.holdsOnlyPart = summary.holdsOnlyPart || nca->holdsOnlyPart();
                     summary.madeHere = summary.madeHere || compressedHere(*nca);
+                    for (int i = 0; i < NcaFile::SectionCount; i++)
+                        summary.compressed = summary.compressed || (nca->section(i) && nca->section(i)->hasCompression());
                     summary.solidBytes = std::max(summary.solidBytes, nca->solidBytes());
                 } else if (record.type == Cnmt::ContentTypeControl) {
                     readNameAndIcon(*openContent(*item, record), summary);
@@ -681,7 +683,7 @@ void TitleSet::addJob(const ItemPtr& main, const ItemPtr& update) {
         job.main = main;
         job.update = update;
         job.inputBytes = inputBytesOf(main, update);
-        job.titleName = readTitleName(contents);
+        job.titleName = readTitleName(contents, &job.displayVersion);
         job.contents = std::move(contents);
         jobs.push_back(std::move(job));
     } catch (const ToolError& e) {
@@ -848,8 +850,11 @@ i64 TitleSet::inputBytesOf(const ItemPtr& main, const ItemPtr& update) const {
 
 NcaPtr TitleSet::openContent(const TitleItem& item, const ContentMetaRecord& record) {
     std::string name = record.id + ".nca";
-    if (const Archive::Entry* entry = item.archive->find(name))
-        return std::make_shared<NcaFile>(item.archive->open(*entry), name, _keyset, _tickets);
+    if (const Archive::Entry* entry = item.archive->find(name)) {
+        auto nca = std::make_shared<NcaFile>(item.archive->open(*entry), name, _keyset, _tickets);
+        nca->titleVersion = item.meta.version;
+        return nca;
+    }
 
     std::string compressed = record.id + ".ncz";
     const Archive::Entry* packed = item.archive->find(compressed);
@@ -858,10 +863,12 @@ NcaPtr TitleSet::openContent(const TitleItem& item, const ContentMetaRecord& rec
     auto source = std::make_shared<NczSource>(item.archive->open(*packed), compressed);
     if (source->length() != record.size)
         throw ToolError(format("%s would decompress to %lld bytes, but its content meta says %lld. The file is damaged", compressed.c_str(), (long long)source->length(), (long long)record.size));
-    return std::make_shared<NcaFile>(source, name, _keyset, _tickets);
+    auto nca = std::make_shared<NcaFile>(source, name, _keyset, _tickets);
+    nca->titleVersion = item.meta.version;
+    return nca;
 }
 
-std::string TitleSet::readTitleName(const std::vector<ContentPair>& contents) {
+std::string TitleSet::readTitleName(const std::vector<ContentPair>& contents, std::string* shownVersion) {
     try {
         for (auto& control : contents) {
             if (control.type != Cnmt::ContentTypeControl)
@@ -883,6 +890,8 @@ std::string TitleSet::readTitleName(const std::vector<ContentPair>& contents) {
                     continue;
                 Bytes nacp((size_t)std::min<i64>(file.size, Nacp::Size));
                 image->read(file.offset, nacp.data(), nacp.size());
+                if (shownVersion)
+                    *shownVersion = Nacp::displayVersion(nacp.data(), nacp.size());
                 return Nacp::choose(Nacp::titles(nacp.data(), nacp.size())).name;
             }
             return "";
@@ -922,14 +931,32 @@ constexpr i64 FlushEvery = 256LL << 20;
 }  // namespace
 
 void NspOutput::makeRoomFor(i64 end) {
-    if (!_setsAside || end <= _setAside)
+    if (end <= _roomFor)
         return;
-    i64 wanted = std::max(end, _setAside + SetAsideStep);
-    // Near the end of what's free, it can still fit if it doesn't ask for more than it needs.
-    if (_file.reserve(wanted) || (wanted > end && _file.reserve(wanted = end)))
-        _setAside = wanted;
-    else
-        _setsAside = false;
+    // Room is checked a step at a time, and set aside where the file system allows, never leaving less than 2% of the SD card free
+    // (roomToKeepOn), or RoomToKeep on a USB drive. A PC over the network has its own disk to look after, and where the system won't say what's
+    // free, writing goes on as before.
+    i64 held = _setsAside ? _setAside : _position;
+    i64 free = sys::knownFreeSpace(_partPath);
+    bool onCard = _path.rfind("sdmc:", 0) == 0;
+    size_t slash = _path.find_last_of('/');
+    std::string where = onCard ? "the SD card" : "'" + _path.substr(0, slash == std::string::npos ? 0 : slash) + "'";
+    i64 total = onCard ? sys::totalSpace("sdmc:/") : 0;
+    // The card not saying is no reason to risk its last byte.
+    if (onCard && (free < 0 || total <= 0))
+        throw ToolError(roomNotKnown(where.c_str(), "no answer"));
+    i64 keep = onCard ? roomToKeepOn(total) : RoomToKeep;
+    i64 wanted = free < 0 ? std::max(end, held + SetAsideStep) : roomToHold(held, end, SetAsideStep, free, keep);
+    if (wanted < 0)
+        throw ToolError(noRoomToKeep(where.c_str(), keep, total));
+    if (_setsAside) {
+        // Near the end of what's free, it can still fit if it doesn't ask for more than it needs.
+        if (_file.reserve(wanted) || (wanted > end && _file.reserve(wanted = end)))
+            _setAside = wanted;
+        else
+            _setsAside = false;
+    }
+    _roomFor = wanted;
 }
 
 NspOutput::~NspOutput() {
@@ -1052,8 +1079,40 @@ Bytes readTitleIcon(const TitleJob& job, bool verify) {
     return {};
 }
 
-std::string outputFileName(const TitleJob& job, const TitleSet& set, const ConvertOptions& options) {
+std::string readableVersion(const std::string& shown) {
+    static const std::string notInNames = "\\/:*?\"<>|[]";
+    std::string kept;
+    for (char c : shown) {
+        if (c >= ' ' && c <= '~' && notInNames.find(c) == std::string::npos)
+            kept += c;
+    }
+    size_t start = kept.find_first_not_of(" ."), end = kept.find_last_not_of(" .");
+    std::string version = start == std::string::npos ? std::string() : kept.substr(start, end - start + 1);
+    if (version.size() > 1 && (version[0] == 'v' || version[0] == 'V') && version[1] >= '0' && version[1] <= '9')
+        version.erase(0, 1);
+    return version;
+}
+
+std::string fileNameForGame(const std::string& gameName, u64 titleId, u32 version, int dlcCount, bool compressed, const NameParts& parts,
+                            const std::string& shownVersion) {
+    std::string readable = parts.readable ? readableVersion(shownVersion) : std::string();
+    std::string versionPart = !parts.version ? std::string() : !readable.empty() ? "[v" + readable + "]" : format("[v%u]", version);
+    std::string brackets = (parts.titleId ? format("[%016llX]", (unsigned long long)titleId) : std::string()) + versionPart +
+                           (parts.dlcCount && dlcCount > 0 ? format("[%dDLC]", dlcCount) : std::string()) + (parts.lz4 && compressed ? "[LZ4]" : "");
+    std::string name = LocalNames::forOutputName(gameName);
+    // Windows takes Con.nsp for a device, and ".nsp" is no name at all, so such a name has the title ID whatever's ticked.
+    static const char* const devices[] = {"CON",  "PRN",  "AUX",  "NUL",  "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+                                          "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"};
+    if (brackets.empty() && (name.empty() || std::any_of(std::begin(devices), std::end(devices), [&](const char* device) { return equalsNoCase(name, device); })))
+        brackets = format("[%016llX]", (unsigned long long)titleId);
+    return (name.empty() || brackets.empty() ? name + brackets : name + " " + brackets) + ".nsp";
+}
+
+std::string outputFileName(const TitleJob& job, const TitleSet& set, const ConvertOptions& options, int dlcCount) {
     u32 version = job.update ? job.update->meta.version : job.main->meta.version;
+    if (job.isBaseGame() && !job.titleName.empty())
+        return fileNameForGame(job.titleName, job.main->meta.titleId, version, dlcCount, options.compress, options.name, job.displayVersion);
+    // DLC without their game, and a game with no name, are named after their file.
     std::string stem = job.stem(version, set.sharesFile(job));
     std::string suffix = !options.compress ? "" : (!stem.empty() && stem.back() == ']') ? "[LZ4]" : " [LZ4]";
     return stem + suffix + ".nsp";
@@ -1246,6 +1305,10 @@ Bytes patchedNacp(const ExtractedGame& game) {
     return nacp;
 }
 
+/// What the control folder's files are built with: the name and icons patched in, and without the mark of a copy it was extracted from, which
+/// would say what that copy was made at. The PC builds it the same way.
+FolderReplacements controlFolderFiles(const ExtractedGame& game) { return {{"control.nacp", patchedNacp(game)}, {CopyMark::FileName, std::nullopt}}; }
+
 }  // namespace
 
 static Bytes patchNpdm(Bytes npdm, const std::string& what) {
@@ -1339,7 +1402,7 @@ void TitleConverter::compressInto(NcaBuilder& builder, int index, const SourcePt
     _foundBytes += data.foundBytes;
 }
 
-NcaInfo TitleConverter::writeFolderNca(TitleOutput& output, const char* label, NcaContentType type, const std::string& folder, u64 titleId, const std::map<std::string, Bytes>& replacements) {
+NcaInfo TitleConverter::writeFolderNca(TitleOutput& output, const char* label, NcaContentType type, const std::string& folder, u64 titleId, const FolderReplacements& replacements) {
     NcaSections sections(NcaFile::SectionCount);
     sections[0] = Sections::romFs(buildRomFsImage(folder, replacements), true, nullptr);
     NcaStream& stream = output.beginNca(label, NcaWriter::totalSize(sections), ".nca");
@@ -1398,7 +1461,8 @@ void TitleConverter::build(const ExtractedGame& game, TitleOutput& output) {
         records.push_back(ContentRecord{info, Cnmt::ContentTypeProgram, 0});
     }
 
-    records.push_back(ContentRecord{writeFolderNca(output, "正在写入其图标与名称", NcaContentType::Control, game.folder + "/control", titleId, {{"control.nacp", patchedNacp(game)}}), Cnmt::ContentTypeControl, 0});
+    records.push_back(ContentRecord{writeFolderNca(output, "正在写入其图标与名称", NcaContentType::Control, game.folder + "/control", titleId, controlFolderFiles(game)), Cnmt::ContentTypeControl, 0});
+
     if (game.hasHtmlDoc)
         records.push_back(ContentRecord{writeFolderNca(output, "正在写入其手册", NcaContentType::Manual, game.folder + "/htmldoc", titleId, {}), Cnmt::ContentTypeHtmlDocument, 0});
     if (game.hasLegalInfo)
@@ -1436,27 +1500,18 @@ void TitleConverter::build(const ExtractedGame& game, TitleOutput& output) {
 NcaSection TitleConverter::passThrough(const SectionSource& source) {
     NcaFile& owner = *source.owner;
     const NcaFsSection& section = *source.section;
-    if (section.fsType() == NcaFsSection::FsPartition) {
+    if (section.fsType() == NcaFsSection::FsPartition)
         owner.openPfs0(section, nullptr);
-    } else if (_options.checkResult) {
-        SourcePtr image = owner.openRomFsImage(section, nullptr);
-        Progress progress("正在校验其他部分", image->length());
-        Bytes buffer(1 << 20);
-        for (i64 done = 0; done < image->length();) {
-            size_t n = (size_t)std::min<i64>((i64)buffer.size(), image->length() - done);
-            image->read(done, buffer.data(), n);
-            done += (i64)n;
-            progress.report(done, done);
-        }
-        progress.done();
-    }
+
 
     NcaSection out;
     out.fsHeader = section.header;
     bool keepEncrypted = section.encryption() != NcaFsSection::EncryptNone;
     if (!keepEncrypted)
         out.fsHeader[4] = NcaFsSection::EncryptNone;
-    out.data = owner.openPhysical(section);
+    // Game data is checked against its hashes as it's written, in the one read that writing it takes. If it turns out damaged, the job stops
+    // and what was written of it is removed. The card is written that much for nothing, but no install has to read the whole file first.
+    out.data = _options.checkResult && section.fsType() == NcaFsSection::FsRomFs ? owner.openChecked(section) : owner.openPhysical(section);
     out.encrypted = keepEncrypted;
     out.upperIv = section.upperIv();
     return out;
@@ -2466,7 +2521,7 @@ i64 sectionSize(const ContentPair& content, const SectionSource& source, const C
 
 i64 metaNcaSize(const std::string& cnmtName, i64 cnmtSize) {
     SourcePtr pfs0 = buildPfs0({{cnmtName, std::make_shared<ZeroSource>(cnmtSize)}});
-    return NcaWriter::HeaderRegionSize + NcaWriter::alignToSector(Sections::pfs0SectionSize(pfs0->length(), Sections::MetaHashBlockSize));
+    return NcaWriter::FirstSectionStart + NcaWriter::alignToSector(Sections::pfs0SectionSize(pfs0->length(), Sections::MetaHashBlockSize));
 }
 
 }  // namespace
@@ -2497,7 +2552,7 @@ SizeEstimate workOut(const TitleJob& job, const ConvertOptions& given, bool meas
     if (options.compress)
         mark = CopyMark::forJob(job, options);
     for (auto& content : job.contents) {
-        i64 nca = NcaWriter::HeaderRegionSize;
+        i64 nca = NcaWriter::FirstSectionStart;
         for (int i : content.sectionsInFileOrder()) {
             SectionSource source = {};
             content.sectionAt(i, source);
@@ -2540,7 +2595,7 @@ SizeEstimate estimateTitle(const TitleJob& job, const ConvertOptions& options) {
 
 SizeEstimate measureTitle(const TitleJob& job, const ConvertOptions& options) { return workOut(job, options, true); }
 
-bool isAlreadyCompressed(const TitleJob& job, const ConvertOptions& options) {
+bool allCompressedAsItIs(const TitleJob& job, const ConvertOptions& options) {
     if (!options.compress || job.update)
         return false;
     for (auto& content : job.contents) {
@@ -2553,23 +2608,20 @@ bool isAlreadyCompressed(const TitleJob& job, const ConvertOptions& options) {
                 return false;
         }
     }
-    // A copy an older version made can come out smaller made again, which is for the console's own games to say. Which version made it is
-    // in a game's control data, which DLC doesn't have, so DLC this tool made is taken as it is, whichever version made it.
-    bool hasControl = false;
-    for (auto& content : job.contents)
-        hasControl = hasControl || content.type == Cnmt::ContentTypeControl;
-    if (options.improveOlderCopies && hasControl && isMadeByThisTool(job)) {
-        CopyMark mark;
-        if (!CopyMark::in(job, mark) || !mark.isCurrent())
-            return false;
-    }
-    // So can one its developer compressed, made again here, which is worked out like any other game. Its updates then need its original,
-    // which is for whoever ticks it to know.
-    if (options.improveOlderCopies && hasControl && !isMadeByThisTool(job) && hasCompressedGameData(job))
-        return false;
-    // Nothing compressing would touch, such as a game that keeps all its data in its program, is as small as it gets too. Otherwise its
-    // compressed copy would come back on the list each time it's analyzed.
     return !job.contents.empty();
+}
+
+bool isAlreadyCompressed(const TitleJob& job, const ConvertOptions& options) {
+    CopyMark mark;
+    return allCompressedAsItIs(job, options) && CopyMark::in(job, mark) && mark.savesNothingAt(options);
+}
+
+bool nothingToCompress(const TitleJob& job, const ConvertOptions& options) { return allCompressedAsItIs(job, options) && !hasCompressedGameData(job); }
+
+bool staysAsItIs(const TitleJob& job, const ConvertOptions& options, bool gameKept, bool held) {
+    if (job.isBaseGame())
+        return isAlreadyCompressed(job, options) || nothingToCompress(job, options);
+    return ((gameKept || held) && allCompressedAsItIs(job, options)) || nothingToCompress(job, options);
 }
 
 bool isMadeByThisTool(const TitleJob& job) {
@@ -2602,7 +2654,7 @@ i64 unpackedBytes(const TitleJob& job, const ConvertOptions& options) {
     Tally tally;
     i64 total = 0;
     for (auto& content : job.contents) {
-        i64 nca = NcaWriter::HeaderRegionSize;
+        i64 nca = NcaWriter::FirstSectionStart;
         for (int i : content.sectionsInFileOrder()) {
             SectionSource source = {};
             content.sectionAt(i, source);
@@ -2626,14 +2678,21 @@ SizeEstimate alreadyCompressedEstimate(const TitleJob& job, const ConvertOptions
     bool ours = isMadeByThisTool(job);
     if (ours)
         same.freedBytes = freedBy(job, options);
-    same.byMakers = !ours && hasCompressedGameData(job);
+    same.wasCompressed = hasCompressedGameData(job);
+    same.byMakers = same.wasCompressed && !ours;
     return same;
 }
 
 bool CopyMark::isCurrent() const { return compareVersions(madeBy, StoresRepeatsOnce) >= 0; }
 
+bool CopyMark::savesNothingAt(const ConvertOptions& options) const {
+    return isCurrent() && titleId != 0 && level >= options.level && blockSize == options.blockSize;
+}
+
 Bytes CopyMark::toBytes() const {
     std::string text = format("hacBrewPackLZ copy 1\nmade by %s\noriginal %lld\n", madeBy.c_str(), (long long)originalBytes);
+    if (titleId != 0)
+        text += format("for %016llX level %d block %d\n", (unsigned long long)titleId, level, blockSize);
     return Bytes(text.begin(), text.end());
 }
 
@@ -2654,7 +2713,22 @@ bool CopyMark::parse(const Bytes& data, CopyMark& out) {
         return false;
     out.madeBy = lines[1].substr(8);
     out.originalBytes = std::stoll(digits);
+    // The fourth line is 1.5.2's; one that's missing or doesn't parse leaves the game unknown.
+    out.titleId = 0;
+    out.level = out.blockSize = 0;
+    unsigned long long title = 0;
+    int level = 0, block = 0, used = 0;
+    if (lines.size() > 3 && lines[3].size() >= 20 && lines[3].rfind("for ", 0) == 0 && lines[3].substr(4, 16).find_first_not_of("0123456789ABCDEFabcdef") == std::string::npos
+        && sscanf(lines[3].c_str() + 4, "%16llx level %d block %d%n", &title, &level, &block, &used) == 3 && lines[3][4 + used] == '\0' && level >= 0 && block >= 0) {
+        out.titleId = title;
+        out.level = level;
+        out.blockSize = block;
+    }
     return true;
+}
+
+bool CopyMark::parseFor(const Bytes& data, u64 titleId, CopyMark& out) {
+    return parse(data, out) && (out.titleId == 0 || out.titleId == titleId);
 }
 
 bool CopyMark::in(const TitleJob& job, CopyMark& out) {
@@ -2673,7 +2747,7 @@ bool CopyMark::in(const TitleJob& job, CopyMark& out) {
                     continue;
                 Bytes data((size_t)file.size);
                 image->read(file.offset, data.data(), data.size());
-                return parse(data, out);
+                return parseFor(data, job.main->meta.titleId, out);
             }
         }
     }
@@ -2683,9 +2757,15 @@ bool CopyMark::in(const TitleJob& job, CopyMark& out) {
 CopyMark CopyMark::forJob(const TitleJob& job, const ConvertOptions& options) {
     CopyMark mark;
     mark.madeBy = EngineVersion;
+    mark.titleId = job.main->meta.titleId;
+    mark.level = options.level;
+    mark.blockSize = options.blockSize;
     // For the tests, a copy as an older version would have made it, which then comes up to be made again.
     if (const char* test = getenv("HBP_TEST_MADE_BY"); test && *test)
         mark.madeBy = test;
+    // For the tests, a mark that names another game, as an edited copy's can.
+    if (const char* other = getenv("HBP_TEST_MARK_FOR"); other && *other)
+        mark.titleId = strtoull(other, nullptr, 16);
     CopyMark before;
     if (in(job, before))
         mark.originalBytes = before.originalBytes;
@@ -2732,7 +2812,7 @@ int CopyMark::compareVersions(const std::string& a, const std::string& b) {
     return 0;
 }
 
-bool updateFits(const TitleJob& job) {
+bool updateFits(const TitleJob& job, std::string* mismatch) {
     constexpr int Samples = 32;
     try {
         for (auto& content : job.contents) {
@@ -2752,8 +2832,14 @@ bool updateFits(const TitleJob& job) {
             }
         }
         return true;
-    } catch (const MismatchError&) {
-        // Anything else, such as a card that won't be read or a key that's missing, is said as it is, rather than as an update that doesn't fit.
+    } catch (const MismatchError& e) {
+        // A game or an update that's damaged (NcaFile::whyMismatch) is said as it is, as anything else is, such as a card that won't be read or
+        // a key that's missing, rather than as an update that doesn't fit.
+        std::string why = e.what();
+        if (why.find("so the game is damaged") != std::string::npos || why.find("so the update is damaged") != std::string::npos)
+            throw;
+        if (mismatch)
+            *mismatch = why;
         return false;
     }
 }
@@ -2806,7 +2892,7 @@ SizeEstimate estimateBuild(const ExtractedGame& game, const ConvertOptions& give
         options.threads = sys::workerCount();
 
     Tally tally;
-    i64 program = NcaWriter::HeaderRegionSize;
+    i64 program = NcaWriter::FirstSectionStart;
     Bytes npdm = readWholeFile(game.folder + "/exefs/main.npdm");
     program += NcaWriter::alignToSector(Sections::pfs0SectionSize(buildPfs0FromFolder(game.folder + "/exefs", {{"main.npdm", npdm}})->length(), Sections::ExefsHashBlockSize));
     if (game.hasLogo)
@@ -2818,8 +2904,8 @@ SizeEstimate estimateBuild(const ExtractedGame& game, const ConvertOptions& give
                                                             : compressedRomFsSize(image, options, tally, false));
     }
 
-    auto romFsNcaSize = [](i64 imageSize) { return NcaWriter::HeaderRegionSize + NcaWriter::alignToSector(Sections::romFsSectionSize(imageSize)); };
-    i64 output = program + romFsNcaSize(buildRomFsImage(game.folder + "/control", {{"control.nacp", patchedNacp(game)}})->length());
+    auto romFsNcaSize = [](i64 imageSize) { return NcaWriter::FirstSectionStart + NcaWriter::alignToSector(Sections::romFsSectionSize(imageSize)); };
+    i64 output = program + romFsNcaSize(buildRomFsImage(game.folder + "/control", controlFolderFiles(game))->length());
     if (game.hasHtmlDoc)
         output += romFsNcaSize(buildRomFsImage(game.folder + "/htmldoc")->length());
     if (game.hasLegalInfo)

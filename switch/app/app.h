@@ -13,7 +13,7 @@
 
 namespace hbp {
 
-constexpr const char* AppVersion = "1.5.1";
+constexpr const char* AppVersion = "1.5.7";
 
 enum Button : u32 {
     ButtonA = 1u << 0,
@@ -101,6 +101,8 @@ public:
     virtual bool memoryIsLimited() = 0;
     /// The firmware has to be new enough to read the compression this stores games with.
     virtual bool firmwareReadsCompression() = 0;
+    /// Whether the console runs from emuMMC, as Atmosphère says, which keeps the console's own memory on the SD card. False when it won't say.
+    virtual bool runsFromEmummc() { return false; }
     /// The console's system version, written as a game's record writes the version it needs: 12.0.0 is 0x30000000. Zero if there's no telling.
     virtual u32 systemVersion() = 0;
     /// A line for the log about what this is running on.
@@ -167,6 +169,10 @@ public:
         bool inToDo = false, inDone = false;
         bool ticked = false;
         bool byHand = false;
+        /// Its list's ticks are the person's (Row::yours).
+        bool yours = false;
+        /// Ticked as the person's, it was found not worth it and stays in To do (Row::heldToDo).
+        bool held = false;
         bool blocked = false;
         std::string state;
         /// What the row says, as drawn: the line under the name, the sizes, and anything said in place of them.
@@ -177,7 +183,7 @@ public:
         bool notSure = false, measured = false;
         /// Analysis hasn't read it in full yet, and would.
         bool unmeasured = false;
-        /// A copy an older version made, looked at again, and what compressing it freed.
+        /// This tool's copy, made by an older version or at other settings, looked at again, and what compressing it freed.
         bool olderCopy = false;
         i64 freedBytes = 0;
         i64 nowBytes = 0, afterBytes = 0, marginBytes = 0, savedBytes = 0;
@@ -234,6 +240,8 @@ public:
         std::string insideSavedTo;
         std::vector<std::string> options;
         int optionFocus = 0;
+        /// What's said under the setting the focus is on.
+        std::string optionHelp;
         std::vector<std::string> menu;
         int menuFocus = 0;
         std::vector<std::string> welcome;
@@ -246,6 +254,8 @@ public:
         std::vector<std::string> crowded;
         /// The list's column headings on the last frame, left to right.
         std::vector<std::string> headings;
+        /// The line over the list on the last frame, such as "3 of 12 ticked".
+        std::string listTitle;
         /// Games drawn with their letters on the last frame though they have an icon, which should never happen either.
         std::vector<std::string> lettersForIcons;
         std::string updateState;
@@ -299,7 +309,7 @@ private:
     /// Settings is a screen of its own, opened from the + menu, so it's only ever come to on purpose.
     enum class Screen { Main, Job, Results, NoKeys, Browse, Welcome, Settings, Details, Inside };
     enum class RowState { Ready, Working, Done, Failed };
-    enum class JobKind { None, Starting, Scanning, Compressing, Extracting, Checking, Removing, Fixing };
+    enum class JobKind { None, Starting, Scanning, Compressing, Extracting, Checking, Removing, Fixing, Renaming, CardCheck };
     enum class TickAction { All, None, WorthIt };
     /// Which games a list shows. It starts on what's still to do, and the - button goes through the others until the app closes.
     enum class View { ToDo, Done, Everything };
@@ -345,6 +355,12 @@ private:
         bool hasDlc = false;
         /// A file this compressed, which repacking with compression off only makes bigger.
         bool compressedFile = false;
+        /// A game file its developer or another tool compressed, which its headers say, so it isn't ticked by itself even before it's
+        /// analyzed: made again, its updates would then need the original game. An installed game's estimate says so once it's analyzed.
+        bool byMakers = false;
+        /// Some of a game file is compressed, by anyone, which its headers say. Installing copies that across as it is, so what it comes to
+        /// then isn't what saving an NSP of it comes to. Whether it is isn't known for a file a PC from before 1.5.2 shares.
+        bool compressedPart = false, compressionNotKnown = false;
         /// With Game and DLC in one file, while game files are saved as NSPs: a copy this tool made whose DLC here isn't all in its file, or DLC
         /// without their game that no one file holds. Saving makes their file again with all of them. The usual rules say whether that's worth
         /// it, and until then it doesn't count as compressed.
@@ -352,12 +368,31 @@ private:
         /// With Game and DLC in one file off, while game files are saved as NSPs: beside this tool's copy of its game, its DLC with no file of
         /// their own, such as one only inside a merged original. Saving gives each one, whatever that saves, and until then the row is to do.
         std::vector<u64> dlcWithoutFile;
+        /// Then, the size of the game's copy, which saving leaves as it is, so it takes no room.
+        i64 keptBytes = 0;
         /// It's known to be there as described, rather than only remembered from last time.
         bool ready = false;
         bool ticked = true;
         bool byHand = false;
+        /// Its list's ticks are the person's: a game on it has been ticked or unticked by hand since this one came onto it. Nothing ticks or
+        /// unticks it by itself then, and ticked, it's done whatever it saves. Worth it only hands the list back.
+        bool yours = false;
+        /// Its list became the person's while it was still waiting for its first look. Its tick was only a placeholder, so that look decides it,
+        /// and then it's yours. One that comes onto the list after that comes unticked and yours.
+        bool yoursAfterLook = false;
+        /// Ticked as the person's while it was to do, and then found not worth it: it stays in To do, where X does it.
+        bool heldToDo = false;
+        /// It lost its tick to a damaged DLC that stopped its game's file. Turning Game and DLC in one file off gives it back.
+        bool lostTick = false;
+        /// Its tick is the person's, as they gave it or as their list's.
+        bool chosen() const { return byHand || yours; }
+        /// A damaged DLC stopped its game's file, which turning Game and DLC in one file off leaves out.
+        bool stoppedByItsDlc() const { return state == RowState::Failed && message.rfind("Its DLC", 0) == 0; }
         bool hasEstimate = false;
         SizeEstimate estimate;
+        /// This tool's copy, made by an older version or at other settings, which its analysis says could be made again: its row says what that
+        /// saves, and what compressing it freed before.
+        bool ownCopyAgain() const { return hasEstimate && estimate.wasCompressed && !estimate.byMakers && !estimate.alreadyCompressed; }
         /// Why it isn't worth compressing, which settles it: it's under Done, saying so.
         std::string belowMinimum;
         /// That's only the minimum saving: compressing it saves something, less than that.
@@ -431,6 +466,13 @@ private:
         bool installFiles = true;
         /// An NSP saved of a game holds its DLC too, after it in title ID order. Off, each DLC gets a file of its own.
         bool dlcInGameFile = true;
+        /// Which parts a game's new file name has after the game's name (NameParts).
+        bool nameId = true;
+        bool nameVersion = true;
+        /// With nameVersion on, the version the game shows in place of its number. A settings file from before it has none, so it's off.
+        bool nameReadable = false;
+        bool nameDlc = true;
+        bool nameLz4 = true;
         /// Where a game that isn't installed yet goes. One that is stays where it is.
         bool installToConsole = false;
         bool deleteInstalled = false;
@@ -443,8 +485,8 @@ private:
         /// Sending problems has been asked about: on the welcome, or the once, for whoever had the welcome before that was on it.
         bool problemsAsked = false;
         /// After its quick first look at each game, analysis goes on to read every game in full, writing nothing, while the app is open, the
-        /// games it could change the answer for first, so every figure ends up exact, ticking the ones worth it. Off, games a first look
-        /// can't vouch for stay unticked.
+        /// games it could change the answer for first, so every figure ends up exact, ticking the ones worth it until the list's ticks are the
+        /// person's. Off, games a first look can't vouch for stay unticked.
         bool thorough = true;
         /// Asked once, after files were first installed and kept, whether to delete them.
         bool deleteAsked = false;
@@ -486,6 +528,9 @@ private:
         std::vector<Choice> choices;
         int focus = 0;
         int cancelChoice = -1;
+        /// A small drawing beside the words, where one shows it better than words alone.
+        enum class Picture { None, CardCheck };
+        Picture picture = Picture::None;
         /// A web address to show as a QR code beside the words, for reading the rest on a phone.
         std::string qr;
         std::string qrCaption;
@@ -674,9 +719,11 @@ private:
         /// The version people know it by, such as 1.0.2.
         std::string displayVersion;
         std::shared_ptr<Image> icon;
-        /// This tool compressed it, which its headers say, whatever the file is called, and what the game came to before, if the copy says.
+        /// This tool compressed it, which its headers say, whatever the file is called, and what the copy says about itself, if it does.
         bool madeHere = false;
-        i64 originalBytes = 0;
+        CopyMark mark;
+        /// Some of its game data is compressed, by anyone, which its headers say, when that's known: a PC from before 1.5.2 doesn't say.
+        bool compressed = false, compressedKnown = true;
         /// Its largest stream packed solid, as an NSZ's solid compression packs it: what keeping it aside takes, if an update reads it.
         i64 solidBytes = 0;
     };
@@ -699,6 +746,8 @@ private:
     /// What's under the folders the list of game files looks in, so that it can pick up where it left off after making way for the other list.
     struct FoundGames {
         bool walked = false;
+        /// The system turned down a folder, so games may be there that aren't among these.
+        bool turnedDown = false;
         std::vector<std::pair<std::string, i64>> files;
         std::vector<std::pair<std::string, i64>> extracted;
     };
@@ -727,6 +776,12 @@ private:
         std::string reason;
         /// What's needed counts a temporary copy of a solid NSZ, without which it's hard to see why.
         bool countsCopy = false;
+        /// What always stays free where it's short, and how big that is, for saying so when it's the 2% of the console's storage.
+        i64 kept = 0;
+        i64 keptTotal = 0;
+        /// What the copy of the game that needs the most is counted at, when it isn't analyzed yet, said so the sum can be checked. Zero otherwise.
+        i64 guessed = 0;
+        std::string guessedName;
     };
 
     struct LoadedGame;
@@ -739,6 +794,7 @@ private:
     /// What the log says about the memory after it ran out, where that can be known.
     std::string memoryNote();
     void removeOldLogs();
+    void keepLastLog();
     void openLog();
     void nameLogLocked();
     void logFolder(const std::string& folder);
@@ -768,6 +824,8 @@ private:
     std::string nspFolder() const;
     std::string extractFolder() const;
     std::string cacheKey(const Row& row) const;
+    /// Where a damaged DLC with no file of its own is remembered (DlcFileFailure).
+    std::string dlcFailureKeyLocked(const Row& row) const;
     /// Where what's been found out about whether a game was rebuilt by this tool is remembered.
     std::string rebuiltKey(const std::string& fingerprint) const;
     void loadCache();
@@ -801,6 +859,11 @@ private:
     void updateFreeSpace();
     std::shared_ptr<Image> listIconFrom(const Bytes& jpeg);
     void bringIn(Row row, std::map<std::string, Row>* previous);
+    /// Which game a row is, whatever its key: the same game found again under another one, as another copy of it, or once it's off the list a
+    /// moment, as when it's looked through again or a read is turned down.
+    static std::string gameOf(const Row& row);
+    /// A row going off the list keeps the tick the person gave it, for when its game comes back (gameOf).
+    void keepTickLocked(const Row& row);
     std::string fingerprintOf(const InstalledGame& game) const;
     Row rowFor(const InstalledGame& game);
     void applyContents(Row& row, const InstalledGame& game);
@@ -838,10 +901,14 @@ private:
     void closeOpenJob();
     ExtractedGame openExtracted(const std::string& path);
     void judgeLocked(Row& row, const ConvertOptions& options);
+    static bool worthTicking(const Row& row);
     void judgeAllLocked();
     void judgeFilesOfLocked(u64 application);
     void installedGoneLocked(const std::set<u64>& applications);
     void sortRowsLocked();
+    /// Keeping the pointer on the games given for each list, as focusedKeysLocked found them before the rows were changed.
+    void sortRowsLocked(const std::vector<std::string>& focused);
+    std::vector<std::string> focusedKeysLocked();
     /// Where a game goes in a sort by gain: those with a figure, then those measured first, then those left out, then those with no answer yet.
     static int gainRank(const Row& row) { return !row.hasEstimate ? 3 : !row.belowMinimum.empty() ? 2 : row.notSure ? 1 : 0; }
     Row* findLocked(const std::string& key);
@@ -862,8 +929,7 @@ private:
 
     // The work (app_work.cpp)
     std::unique_ptr<LoadedGame> loadGame(u64 application);
-    SizeEstimate estimateJob(const TitleJob& job, const ConvertOptions& options);
-    SizeEstimate measureJob(const TitleJob& job, const ConvertOptions& options);
+    SizeEstimate workOutJob(const TitleJob& job, const ConvertOptions& options, bool measure, bool asItIs);
     bool estimateOnPc(const Row& row, SizeEstimate& estimate, bool measure = false);
     SizeEstimate estimateRow(const Row& row);
     /// The same from reading all of it, writing nothing, for a game a first look can't vouch for.
@@ -879,11 +945,17 @@ private:
     /// copy is a temporary copy beside it while it works, of a solid NSZ, which is said if that's what makes it too much.
     void needRoom(Storage storage, i64 output, i64 copy = 0);
     void needRoomIn(const std::string& folder, i64 output, i64 copy = 0);
+    /// How big the console's storage is, which sets what stays free on it while working (roomToKeepOn), or 0 when it won't say.
+    i64 sizeOf(Storage storage);
+    /// The same for a folder: the SD card's size for one on it, and 0 for a USB drive, where RoomToKeep is what stays free.
+    static i64 cardSizeFor(const std::string& folder);
     bool goesOnConsole(const Row& row) const;
     /// How much memory a solid NSZ's stream read out of order can be kept in: what's spare, less what small sections are kept in.
     static i64 solidMemory();
     /// What of a row's solid streams may not fit in that memory, and so may go in a temporary copy on the SD card while it's worked on.
     static i64 temporaryCopy(const Row& row);
+    /// The room saving a row's files needs, from what it's estimated to come to.
+    static i64 savingNeeds(const Row& row, const SizeEstimate& estimate);
     bool onTheSdCard(const std::string& path);
     bool replacesInstalled() const { return _settings.replaceInstalled; }
     Storage installTarget() const { return _settings.installToConsole || _consoleOnce ? Storage::Nand : Storage::Sd; }
@@ -907,7 +979,8 @@ private:
     std::vector<std::string> measureKeysLocked(int tab);
     void explainMeasuring(int tab);
     void offerToDeleteInstalled();
-    std::set<std::string> installedFilesLocked(const std::vector<std::string>& installed, bool say);
+    std::map<u64, u32> updatesOnConsole(const std::vector<std::string>& installed);
+    std::set<std::string> installedFilesLocked(const std::vector<std::string>& installed, bool say, const std::map<u64, u32>& updates);
     void workPlannedFor(const Row& row, JobKind kind, i64 (&planned)[2]) const;
     void prepareJob(const std::vector<std::string>& keys, JobKind kind);
     std::shared_ptr<Image> iconForJob(const Row& row);
@@ -923,6 +996,7 @@ private:
     std::vector<std::string> _fitCut;
     std::vector<std::string> _crowded;
     std::vector<std::string> _headings;
+    std::string _listTitle;
     /// Games that have an icon but got their letters instead, on the frame being drawn, which should never happen.
     std::vector<std::string> _lettersForIcons;
     void noteStepLocked(const char* label);
@@ -942,11 +1016,22 @@ private:
                   bool remake, const std::vector<u64>& needFile, ResultLine& result);
     void deleteInstalledFiles(const std::vector<std::string>& installed, std::string& detail);
     static ResultLine resultFor(const Row& row);
-    void workThrough(const std::vector<std::string>& keys, const char* whenItFails, const std::function<void(const Row&, ResultLine&)>& work, const std::function<std::string(int, double)>& summary);
+    /// writesALot: it stops before the next game on a low battery (batteryTooLow), as compressing does. Renaming, fixing and removing take a
+    /// moment and write next to nothing, and checking only reads, so they go ahead.
+    void workThrough(const std::vector<std::string>& keys, const char* whenItFails, const std::function<void(const Row&, ResultLine&)>& work,
+                     const std::function<std::string(int, double)>& summary, bool writesALot = false);
     void forEachTitle(const Row& row, const std::function<void(const TitleJob&, const TitleSet&)>& work);
     void extract(const std::vector<std::string>& keys);
     void check(const std::vector<std::string>& keys);
     void remove(const std::vector<std::string>& keys);
+    /// What renaming these games' files comes to (Rename the file, Rename ticked): each that's this app's copy, by what's in it, on the SD card
+    /// or a USB drive, and isn't called what File names calls it, with the name it gets in its own folder. Worked out from what's known of the
+    /// files, asking the card nothing.
+    std::vector<std::pair<std::string, std::string>> renamePlan(const std::vector<std::string>& keys);
+    std::vector<std::pair<std::string, std::string>> renamePlanLocked(const std::vector<std::string>& keys);
+    /// The name File names gives a game file's row's file, when that's this app's copy on the SD card or a USB drive. Empty for anything else.
+    std::string copyNameLocked(const Row& row);
+    void rename(const std::vector<std::string>& keys);
     void uninstall(const Row& row);
     void deleteFolder(const std::string& path);
 
@@ -982,23 +1067,45 @@ private:
     void askToFixMarks();
     /// Takes that off each game's record, and tells the console the version there is the one to start.
     void fixMarks(const std::vector<std::string>& keys);
+    /// Installed games the home menu has lost from its list: says how many, and offers to put them back on it.
+    void askToBringBack();
+    /// Puts each back on the home menu's list, with its update and DLC, as an install does. Stops at the first the console turns down.
+    void bringBack(const std::vector<MissingGame>& games);
+    /// Check the SD card: the question first, then the check, its test files in cardCheckFolder.
+    void askToCheckCard();
+    void startCardCheck(i64 free, i64 total);
+    void checkTheCard(i64 free, i64 total);
+    /// Test files a power cut left behind, deleted when the app opens.
+    void clearCardCheckLeftovers();
+    std::string cardCheckFolder();
+    i64 cardCheckFree();
+    i64 cardCheckTotal();
     /// What that comes to for a game: an update newer than the copy is to be made part of it, and one that isn't blocks it.
     void judgeUpdateOver(InstalledGame& game);
     /// Throws, saying what it takes, if an update to be made part of a game installed as a copy this compressed doesn't fit it.
     void checkUpdateFits(const TitleJob& job, bool installedOverIt);
-    void showToast(const std::string& text);
+    void showToast(const std::string& text, double seconds = 2.2, const char* button = nullptr, size_t buttonAt = 0, size_t labelLength = 0);
     void showAbout();
     void toggleRow(int index);
-    void tickAll(bool ticked);
+    /// The game with that key on the list as it's shown, or -1.
+    int shownIndexOf(const std::string& key);
+    /// The person ticks or unticks a game, which is then theirs, and isn't put back as it was after doing just one game (restoreTicks).
+    void tickByHandLocked(Row& row, bool ticked);
+    bool tickAll(bool ticked);
+    bool takeTicksLocked(const Row* changed);
     void tickWorthIt();
+    void handBackLocked(int tab);
+    /// A list the person has emptied, once it's settled, hands ticking back as Worth it only does.
+    void handBackIfEmptyLocked(int tab);
     int tickActionCount() const;
     bool tickActionChangesLocked(TickAction action);
     TickAction nextTickActionLocked();
     static const char* tickActionLabel(TickAction action);
     void cycleTicks();
-    void onlyTheSelected(std::function<void()> action);
+    void onlyThis(const std::string& key, std::function<void()> action);
     void onlyThese(const std::vector<std::string>& keys, std::function<void()> action);
     void restoreTicks();
+    void restoreTickLocked(Row& row, std::pair<bool, bool> saved);
     std::vector<std::string> tickedGames();
     void setTab(int tab);
     /// Where L and R are: the overview is first, then the lists.
@@ -1047,6 +1154,8 @@ private:
     void askToStop();
     /// What's selected, or everything that's ticked.
     void askToRemove(bool allTicked);
+    /// The same, for Rename the file and Rename ticked.
+    void askToRename(bool allTicked);
     MenuFacts menuFacts();
     /// Opens the + menu on a page. Its first page is the one it's opened on, unless it's a page reached from another (root).
     void openMenu(int page = MenuMain, int root = -1);
@@ -1300,10 +1409,9 @@ private:
     void drawTile(Canvas& c, const std::shared_ptr<Image>& icon, Color tile, const std::string& name, int x, int y, int size, int radius);
     void drawSpinner(Canvas& c, float cx, float cy, float radius);
     void drawBar(Canvas& c, Rect r, double fraction, Color fill);
-    /// What compressing a game saves, as a share of what it is now, from the left on a quiet track, in one green that's stronger the more it
-    /// saves (shareColor, given what it comes to). Faint for a game that isn't ticked.
-    void drawShareBar(Canvas& c, Rect r, double share, bool faint = false);
-    Color shareColor(double share) const;
+    /// What compressing a game saves, as a share of what it is now, filled from the left on a quiet track. It's in the app's own colour unless a
+    /// row of a list gives one: amber when the game isn't worth it, red when it grows, grey when it isn't ticked.
+    void drawShareBar(Canvas& c, Rect r, double share, std::optional<Color> color = std::nullopt);
     /// Details or Look inside still reading something, which keeps a spinner turning.
     bool insideLoadingLocked() const;
 
@@ -1336,6 +1444,8 @@ private:
     std::set<std::string> _hidden;
     std::map<std::string, IndexedFile> _fileIndex;
     bool _fileIndexChanged = false;
+    /// A file where NSPs are saved was turned down by the card, so what it holds isn't known yet.
+    bool _nspFolderUnsettled = false;
     /// What the list of game files was last made from, which it's made from again when a setting changes which copy of a game is used.
     std::vector<std::string> _listedPaths;
     FoundGames _found;
@@ -1398,6 +1508,12 @@ private:
     }
     /// Games from files go on the console for this job, as the SD card hadn't room for them and the console had.
     std::atomic<bool> _consoleOnce{false};
+    /// The person chose Go on anyway when told the card is nearly full: the next question about compressing goes by RoomToKeep.
+    bool _goOnAnyway = false;
+    /// The job about to start was gone on with that way: it keeps RoomToKeep, set as it starts on the worker.
+    bool _goOnAnywayJob = false;
+    /// The app is closing: retries that can wait for next time stop.
+    std::atomic<bool> _closing{false};
     /// What the last job installed from files that were kept, for asking the once whether to delete them.
     std::vector<std::string> _installedKept;
     /// Measuring by itself waits while the battery's low, which is only asked about now and then.
@@ -1500,6 +1616,8 @@ private:
     std::string _resultsDetail;
     /// What to do about what stopped a job before it got to any game, said under "未做任何改动".
     std::string _resultsAdvice;
+    /// What the results say where the list of games would be, when a job has none.
+    std::string _resultsEmptyTitle = "Nothing was changed";
     i64 _freeSd = -1, _totalSd = 0, _freeNand = -1, _totalNand = 0, _freeUsb = -1, _totalUsb = 0;
     /// What went wrong that nothing was expecting, which gets shown, as there may be no log to look at.
     std::string _unexpected;
@@ -1566,11 +1684,19 @@ private:
     bool _logDecided = false;
     /// Why the log can't be written, which gets shown, as there's no log to look at.
     std::string _logProblem;
+    /// Whether the last time's log has been kept as "log before.txt" yet, which is done once, and what went wrong if it couldn't be.
+    bool _lastLogKept = false;
+    std::string _keptLogProblem;
     bool _closedDown = false;
     std::string _saveProblem;
     bool _saveProblemShown = false;
     /// What happened last time that's worth saying, such as a job a power cut interrupted.
     std::vector<std::string> _notes;
+    /// Installed games missing from the home menu's list, found the first time the installed games are looked through, once what the last job
+    /// left is dealt with. Asked about once each time the app opens.
+    std::vector<MissingGame> _missing;
+    std::atomic<bool> _missingLooked{false};
+    bool _missingAsked = false;
 
     // What's on the screen
     Screen _screen = Screen::Main;
@@ -1596,8 +1722,18 @@ private:
     int _focusSeen[TabCount] = {0, 0};
     double _scroll[TabCount] = {0, 0};
     int _tickStep[TabCount] = {0, 0};
-    /// What was ticked before doing something to just the selected game, to go back to afterwards.
-    std::vector<std::pair<std::string, std::pair<bool, bool>>> _savedTicks;
+    /// Where Y had got to when a list became the person's and it went to Worth it only, to go on from there afterwards, or -1.
+    int _tickSkipped[TabCount] = {-1, -1};
+    /// What was ticked before doing something to just the selected game, to go back to afterwards: each game's tick, and whether it was by hand.
+    std::map<std::string, std::pair<bool, bool>> _savedTicks;
+    /// Each list's ticks are the person's (Row::yours).
+    bool _listYours[TabCount] = {false, false};
+    /// The person's ticks of games off the list for now, by gameOf, to give back when they come back.
+    struct HeldTick {
+        bool ticked, byHand, yours, yoursAfterLook, heldToDo;
+        bool lostTick = false;
+    };
+    std::map<std::string, HeldTick> _heldTicks;
     double _focusShown = 0;
     double _scrollShown = 0;
     double _tabShown = 0;
@@ -1641,6 +1777,15 @@ private:
     std::vector<Hit> _hits;
     std::string _toast;
     double _toastUntil = 0;
+    /// A button the message names, drawn as it looks at the bottom of the screen before the words at _toastButtonAt, while the message is
+    /// still the one it was given with.
+    const char* _toastButton = nullptr;
+    size_t _toastButtonAt = 0;
+    /// How much of the message after it is the button's label, drawn as the bottom of the screen draws it.
+    size_t _toastLabelLength = 0;
+    std::string _toastButtonWith;
+    /// The note that ticks have become the person's has been said since the app opened.
+    bool _ticksNoted = false;
     double _time = 0;
     /// How long the last frame took to draw, for the tests to find the slow ones.
     double _lastDrawMs = 0;

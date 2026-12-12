@@ -134,6 +134,7 @@ App::~App() {
 }
 
 void App::shutdown() {
+    _closing = true;
     _sink->stop = true;
     _worker.join();
     _analyst.join();
@@ -156,9 +157,13 @@ void App::shutdown() {
         _working = false;
         _platform.setWorking(false, false);
     }
-    if (!_closedDown && _log) {
+    // A log that couldn't be written a moment ago, as when the card's link has just closed and come back over a new one, is tried once more
+    // now, so that what it kept meanwhile isn't lost.
+    if (!_closedDown && (_log || !_logUnwritten.empty())) {
         _closedDown = true;
-        logLine("正在关闭");
+        _logRetryAt = 0;
+        logLine("Closing");
+
         logFolder(_platform.dataFolder());
     }
 }
@@ -169,17 +174,8 @@ void App::shutdown() {
 void App::logLine(const std::string& text) {
     sys::Lock lock(_logMutex);
     std::string line = format("[%7.1f] %s\n", sys::now(), text.c_str());
-    constexpr size_t RecentLines = 3000;
-    _recentLog.push_back(line);
-    if (_recentLog.size() > RecentLines)
-        _recentLog.pop_front();
-    if (!_logDecided) {
-        _earlyLog.push_back(line);
-        return;
-    }
-    if (_logPath.empty())
-        return;
-    // Said as soon as it's known rather than at the end, which a console that goes down never gets to.
+    // Said as soon as it's known rather than at the end, which a console that goes down never gets to. What's kept in memory for a report
+    // has it too, as the card may have stopped answering by then (askCard in nx_sys.cpp).
     sys::Refusals refused = sys::refusals();
     if (refused.total() > _refusalsLogged) {
         _refusalsLogged = refused.total();
@@ -191,6 +187,16 @@ void App::logLine(const std::string& text) {
     // Each one in detail, the first few times, for working out why it happens.
     for (auto& detail : sys::takeRefusalDetails())
         line += format("[%7.1f] %s\n", sys::now(), detail.c_str());
+    constexpr size_t RecentLines = 3000;
+    _recentLog.push_back(line);
+    if (_recentLog.size() > RecentLines)
+        _recentLog.pop_front();
+    if (!_logDecided) {
+        _earlyLog.push_back(line);
+        return;
+    }
+    if (_logPath.empty())
+        return;
     // Kept until the card lets it be written, a few hundred KB at most, the newest.
     constexpr size_t MostUnwritten = 256 << 10;
     _logUnwritten += line;
@@ -236,11 +242,42 @@ void App::removeOldLogs() {
         sys::removeFile(folder + old);
 }
 
+/// The log of the time before is kept beside this one as "log before.txt", as opening the app again lost the log of whatever had gone wrong.
+/// A rename writes nothing, and only the once, when the app opens: turning Keep a log off and on again mustn't take this time's log for it.
+void App::keepLastLog() {
+    if (_lastLogKept)
+        return;
+    _lastLogKept = true;
+    std::string folder = _platform.dataFolder(), last = folder + "/log.txt", kept = folder + "/log before.txt";
+    try {
+        // A turned-down answer (2001-0106) never means it's missing, so it's moved all the same. The log kept from before goes only once this
+        // one is known to be there.
+        sys::Presence was = sys::presence(last);
+        if (was == sys::Presence::Missing)
+            return;
+        if (was == sys::Presence::There)
+            sys::removeFile(kept);
+        try {
+            sys::renameFile(last, kept);
+        } catch (const ToolError&) {
+            // The console won't rename over a file: asked again, and moved over the older one if it's there now.
+            if (was == sys::Presence::There || sys::presence(last) != sys::Presence::There)
+                throw;
+            sys::removeFile(kept);
+            sys::renameFile(last, kept);
+        }
+    } catch (const ToolError& e) {
+        // The log then starts again over the last one, as before.
+        _keptLogProblem = std::string("Couldn't keep the last log as log before.txt: ") + e.what();
+    }
+}
+
 void App::openLog() {
     // Whatever an earlier log was waiting to do, as Keep a log can be turned off and on again: renaming log-other.txt then would delete the
     // log.txt this one is.
     _logNameTries = 0;
     _logNameNextTry = _logRetryAt = 0;
+    keepLastLog();
     try {
         removeOldLogs();
         _logPath = _platform.dataFolder() + "/log.txt";
@@ -259,6 +296,10 @@ void App::openLog() {
             _logNameNextTry = _logNameTurnedDownAt + LogNameEvery;
             logLine(_logProblem);
             _logProblem.clear();
+        }
+        if (!_keptLogProblem.empty()) {
+            logLine(_keptLogProblem);
+            _keptLogProblem.clear();
         }
     } catch (const ToolError& e) {
         _logProblem = e.what();
@@ -363,6 +404,7 @@ void App::start() {
     logLine(_platform.aboutSystem());
     logFolder(_platform.dataFolder());
     logFolder(_platform.backupFolder());
+    clearCardCheckLeftovers();
 
     _memoryLimited = _platform.memoryIsLimited();
     watchMemory();
@@ -492,6 +534,7 @@ void App::runInBackground(JobKind kind, std::function<void()> work) {
                 noteUnexpected("非普通错误");
             }
             _scanningTab = -1;
+            keepingTheLeast = false;
             _jobKind = JobKind::None;
             _workerRunning = false;
             _dirty = true;

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <mutex>
 
 #include <map>
 
@@ -35,7 +36,25 @@ public:
     void setFirmwareRefuses(bool refuses) { _firmwareRefuses = refuses; }
     /// Reads of written contents come back with a wrong byte.
     void setCardCorrupts(bool corrupts) { _cardCorrupts = corrupts; }
-    void setFree(Storage storage, i64 bytes) { _free[storage == Storage::Sd ? 1 : 0] = bytes; }
+    /// What's free from now on, which goes down as copies are written and up as contents are deleted. -1 for plenty.
+    void setFree(Storage storage, i64 bytes);
+    /// How big the storage says it is, which sets what stays free on it (roomToKeepOn). 0 for a console that won't say.
+    void setTotal(Storage storage, i64 bytes) { _total[storage == Storage::Sd ? 1 : 0] = bytes; }
+    /// The least that was free since setFree.
+    i64 lowestFree(Storage storage) const { return _lowest[storage == Storage::Sd ? 1 : 0]; }
+    /// What a copy being written takes on the storage, or gives back.
+    void take(Storage storage, i64 bytes);
+    /// What's free, as a copy being written asks for it: refused from the Nth time on, once refuseFreeFrom is given.
+    i64 freeForWriter(Storage storage);
+    int freeAsked() const { return _freeAsked; }
+    void refuseFreeFrom(int asked) {
+        _freeAsked = 0;
+        _refuseFreeFrom = asked;
+    }
+    /// Whether this part is there goes unanswered, as when the console turns the question down.
+    void refuseToSay(const MetaKey& key) { _unanswered.push_back(key); }
+    /// What the system's Archive Software leaves: the game's list, and nothing it lists.
+    void archive(u64 applicationId);
     /// What the home menu would show for a game.
     void setAppearance(u64 applicationId, std::string name, Bytes icon) { _appearance[applicationId] = {std::move(name), std::move(icon)}; }
 
@@ -45,6 +64,20 @@ public:
     std::vector<std::string> strayFiles();
 
     std::vector<u64> listApplications() override;
+    std::vector<InstalledPart> installedParts() override;
+    /// What's installed can't be read, as with an SD card whose content list the system turns down.
+    bool partsRefused = false;
+    /// The home menu's list turns down being changed from the Nth time on, as a damaged one does. Zero means it never does.
+    void refuseRecordsFrom(int asked) {
+        _recordsAsked = 0;
+        _refuseRecordsFrom = asked;
+        _refuseRecordsOnce = false;
+    }
+    /// The same, for that one time only.
+    void refuseRecordsOnce(int asked) {
+        refuseRecordsFrom(asked);
+        _refuseRecordsOnce = true;
+    }
     InstalledGame describe(u64 applicationId) override;
     void readControl(InstalledGame& game) override;
     SourcePtr openContent(Storage storage, const ContentId& id, i64 size) override;
@@ -90,6 +123,8 @@ public:
 
     /// How often names and icons have been read, which is what takes the time on the real thing.
     std::atomic<int> controlReads{0};
+    /// Set by a test, what reading a game's name and icon takes, in milliseconds, so something can be done while it's read.
+    std::atomic<int> slowControlMs{0};
     /// Writes of new contents, and how many of them started or ended inside one of the 16 KB blocks the console encrypts an installed game
     /// in on the SD card, other than where the content ends. Each of those has that block written twice on the real thing.
     std::atomic<int> contentWrites{0};
@@ -98,7 +133,6 @@ public:
     std::string contentPath(Storage storage, const ContentId& id) const;
     std::string placeholderPath(Storage storage, const std::string& token) const;
     bool cardCorrupts() const { return _cardCorrupts; }
-    i64 freeFor(Storage storage) const { return _free[storage == Storage::Sd ? 1 : 0]; }
 
 private:
     std::string storageFolder(Storage storage) const;
@@ -113,8 +147,18 @@ private:
     bool _firmwareRefuses = false;
     bool _cardCorrupts = false;
     i64 _free[2] = {-1, -1};
+    i64 _total[2] = {64LL << 30, 64LL << 30};
+    std::atomic<i64> _used[2]{};
+    std::mutex _takeLock;
+    i64 _lowest[2] = {INT64_MAX, INT64_MAX};
+    int _freeAsked = 0;
+    int _refuseFreeFrom = 0;
+    int _recordsAsked = 0;
+    int _refuseRecordsFrom = 0;
+    bool _refuseRecordsOnce = false;
     int _nextPlaceholder = 1;
     std::vector<Bytes> _tickets;
+    std::vector<MetaKey> _unanswered;
     std::map<u64, std::pair<std::string, Bytes>> _appearance;
 };
 

@@ -33,12 +33,6 @@ internal static class Sgr
     /// <summary>What's left of a bar.</summary>
     public static readonly string Track = Make("38;5;238");
 
-    /// <summary>What a game saves, on its bar: one green, stronger the more it saves, as on the Switch. A saving of 10% or less is the
-    /// quietest, one of 60% or more the strongest, in the four shades of it a terminal has.</summary>
-    public static string Saving(double saved) => SavingShades[(int)Math.Round(Math.Clamp((saved - 0.10) / 0.50, 0, 1) * 3)];
-
-    private static readonly string[] SavingShades = [Make("38;5;29"), Make("38;5;35"), Make("38;5;42"), Make("38;5;78")];
-
     public static string For(UiLevel level) => level switch
     {
         UiLevel.Heading => Strong,

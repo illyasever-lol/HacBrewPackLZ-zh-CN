@@ -31,6 +31,7 @@ ENTRIES = {
     'solid_files': 'the folder app_test real takes as HBP_TEST_SOLID_FILES',
     'matrix_work': 'the matrix\'s TESTDIR, which keeps its prepared title',
     'gui_large': 'an NSP that takes over 15 s to compress, for the Windows app\'s test',
+    'update_chain': 'real games with two updates, each as [base, older update, newer update], for update_chain.py (left out: it\'s skipped)',
     'linux_wsl': 'the WSL distribution build_release.py runs the Linux program in (left out: that check is skipped)',
     'switch_ip': 'the Switch\'s address on the network',
     'switch_ftp_port': 'the port of its FTP server',

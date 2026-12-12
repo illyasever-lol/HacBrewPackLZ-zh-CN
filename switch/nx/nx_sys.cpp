@@ -43,7 +43,21 @@ std::string codeOf(Result rc) { return format("%04u-%04u", 2000 + R_MODULE(rc), 
     throw ToolError(message);
 }
 
+/// libnx's link to the system's file service has been closed from the other end, which nothing here does: every request over it answered
+/// 2001-0123 after that, and nothing more could be saved until the app was opened again, as two testers found. The first time, the card is
+/// opened again over a link of the app's own, and everything after goes over that (askCard). Files already open stay on the old one. It's one
+/// session where libnx keeps three, so requests take turns. Neither link is closed before the app ends (closeNewLink), as the system could
+/// give a closed one's number to a new link, and a file of the old one's could then reach the wrong one.
+::Mutex g_newLinkLock = {};
+Service g_newLink = {};
+FsFileSystem g_newCard = {};
+std::atomic<bool> g_onNewLink{false};
+bool g_newLinkTried = false;
+bool g_newLinkClosedNoted = false;
+
 FsFileSystem* sdCard() {
+    if (g_onNewLink)
+        return &g_newCard;
     FsFileSystem* fs = fsdevGetDeviceFileSystem("sdmc");
     if (!fs)
         throw ToolError("无法访问 SD 卡");
@@ -187,6 +201,51 @@ static void noteRefusal(const char* asked, const std::string& what, Result rc, i
     mutexUnlock(&g_detailsLock);
 }
 
+/// The card over a new link to the file service, made as libnx makes its own (fsInitialize, fsOpenSdCardFileSystem).
+static Result openNewLink() {
+    Result rc = smGetService(&g_newLink, "fsp-srv");
+    if (R_FAILED(rc))
+        return rc;
+    rc = serviceConvertToDomain(&g_newLink);
+    if (R_SUCCEEDED(rc)) {
+        u64 placeholder = 0;
+        rc = serviceDispatchIn(&g_newLink, 1, placeholder, .in_send_pid = true);
+    }
+    if (R_SUCCEEDED(rc))
+        rc = serviceDispatch(&g_newLink, 18, .out_num_objects = 1, .out_objects = &g_newCard.s);
+    if (R_FAILED(rc))
+        serviceClose(&g_newLink);
+    return rc;
+}
+
+/// Whether a request that found its link to the card closed can be asked again, over the app's own link: opened the first time it's needed,
+/// once each time the app opens. If that one closes too, nothing more is tried. Both are said in the log, for working out why it happens.
+static bool askedOverNewLink(const std::string& what, const char* asked, int others, bool wasOnNewLink) {
+    mutexLock(&g_newLinkLock);
+    std::string said;
+    if (wasOnNewLink) {
+        if (!g_newLinkClosedNoted)
+            said = format("The SD card's new link closed too (2001-0123) at %.2f s, when asked to %s %s. Nothing more is tried until the app opens again",
+                          now(), asked, what.c_str());
+        g_newLinkClosedNoted = true;
+    } else if (!g_newLinkTried) {
+        g_newLinkTried = true;
+        Result rc = openNewLink();
+        g_onNewLink = R_SUCCEEDED(rc);
+        said = format("The SD card stopped answering (2001-0123) at %.2f s, when asked to %s %s, with %d other requests of the app's going. ", now(),
+                      asked, what.c_str(), others);
+        said += R_SUCCEEDED(rc) ? "A new link to it worked, and what follows goes over that" : "A new link to it didn't work either (" + codeOf(rc) + ")";
+    }
+    bool again = !wasOnNewLink && g_onNewLink;
+    mutexUnlock(&g_newLinkLock);
+    if (!said.empty()) {
+        mutexLock(&g_detailsLock);
+        g_details.push_back(said);
+        mutexUnlock(&g_detailsLock);
+    }
+    return again;
+}
+
 /// Requests to the card have been seen to be turned down by the kernel at no particular time, even when hardly anything else was going on, with
 /// 2001-0106. That's an invalid memory state, not being out of handles, which is 2001-0105, though it was long taken for that. It's one file or
 /// folder that's turned down, for anything from a second to more than five, while everything around it goes through. Each one is a chance of
@@ -198,9 +257,15 @@ template <typename Attempt>
 Result askCard(const std::string& what, const char* asked, Attempt attempt) {
     int others = 0;
     Result rc;
+    bool onNewLink = g_onNewLink;
     {
         InFlight going;
         others = g_inFlight - 1;
+        rc = attempt();
+    }
+    // Asked again once over a link of the app's own, which each attempt gets from sdCard().
+    if (rc == MAKERESULT(Module_Kernel, KernelError_ConnectionClosed) && askedOverNewLink(what, asked, others, onNewLink)) {
+        InFlight going;
         rc = attempt();
     }
     if (!isRefusal(rc))
@@ -211,6 +276,14 @@ Result askCard(const std::string& what, const char* asked, Attempt attempt) {
     g_lastRefusedFor = what;
     mutexUnlock(&g_lastRefusal);
     return rc;
+}
+
+void closeNewLink() {
+    g_onNewLink = false;
+    if (serviceIsActive(&g_newCard.s))
+        fsFsClose(&g_newCard);
+    if (serviceIsActive(&g_newLink))
+        serviceClose(&g_newLink);
 }
 
 std::vector<std::string> takeRefusalDetails() {
@@ -256,19 +329,19 @@ File::File(const std::string& path, Mode mode, i64 sizeHint) {
         return;
     }
 
-    FsFileSystem* fs = sdCard();
+    // The card for each request, as it can be on a new link by the next one (askCard).
     Result rc;
     if (mode == Mode::Create) {
-        askCard(path, "delete file", [&] { return fsFsDeleteFile(fs, inner(path)); });
-        rc = askCard(path, "create file", [&] { return fsFsCreateFile(fs, inner(path), 0, sizeHint >= LargestPlainFile ? FsCreateOption_BigFile : 0); });
+        askCard(path, "delete file", [&] { return fsFsDeleteFile(sdCard(), inner(path)); });
+        rc = askCard(path, "create file", [&] { return fsFsCreateFile(sdCard(), inner(path), 0, sizeHint >= LargestPlainFile ? FsCreateOption_BigFile : 0); });
         if (R_FAILED(rc))
             fail(rc, format("Couldn't create '%s' (%s)", path.c_str(), codeOf(rc).c_str()));
     } else if (mode == Mode::Sized) {
         u32 option = sizeHint >= LargestPlainFile ? FsCreateOption_BigFile : 0;
-        rc = askCard(path, "create file", [&] { return fsFsCreateFile(fs, inner(path), sizeHint, option); });
+        rc = askCard(path, "create file", [&] { return fsFsCreateFile(sdCard(), inner(path), sizeHint, option); });
         if (R_FAILED(rc)) {
-            askCard(path, "delete file", [&] { return fsFsDeleteFile(fs, inner(path)); });
-            rc = askCard(path, "create file", [&] { return fsFsCreateFile(fs, inner(path), sizeHint, option); });
+            askCard(path, "delete file", [&] { return fsFsDeleteFile(sdCard(), inner(path)); });
+            rc = askCard(path, "create file", [&] { return fsFsCreateFile(sdCard(), inner(path), sizeHint, option); });
         }
         if (R_FAILED(rc))
             fail(rc, format("Couldn't create '%s' (%s)", path.c_str(), codeOf(rc).c_str()));
@@ -276,7 +349,7 @@ File::File(const std::string& path, Mode mode, i64 sizeHint) {
     std::unique_ptr<Impl> impl(new Impl);
     impl->path = path;
     u32 openMode = mode == Mode::Read ? FsOpenMode_Read : mode == Mode::Sized ? FsOpenMode_Write : FsOpenMode_Read | FsOpenMode_Write | FsOpenMode_Append;
-    rc = askCard(path, "open file", [&] { return fsFsOpenFile(fs, inner(path), openMode, &impl->file); });
+    rc = askCard(path, "open file", [&] { return fsFsOpenFile(sdCard(), inner(path), openMode, &impl->file); });
     if (R_FAILED(rc))
         fail(rc, format("Couldn't open '%s' (%s)", path.c_str(), codeOf(rc).c_str()));
     _impl = impl.release();
@@ -600,12 +673,11 @@ void makeDirectories(const std::string& path) {
         }
         return;
     }
-    FsFileSystem* fs = sdCard();
     // Past the card's name.
     std::string part;
     for (const char* c = path.c_str() + 5;; c++) {
         if ((*c == '/' || !*c) && !part.empty())
-            askCard(part, "make folder", [&] { return fsFsCreateDirectory(fs, FsPath(part.c_str())); });
+            askCard(part, "make folder", [&] { return fsFsCreateDirectory(sdCard(), FsPath(part.c_str())); });
         if (!*c)
             break;
         part += *c;
@@ -652,16 +724,18 @@ void renameFile(const std::string& from, const std::string& to) {
         fail(rc, format("Couldn't rename '%s' (%s)", from.c_str(), codeOf(rc).c_str()));
 }
 
-i64 freeSpace(const std::string& path) {
+i64 knownFreeSpace(const std::string& path) {
     if (remote::isRemote(path))
-        return 0;
+        return -1;
     if (!onCard(path)) {
         struct statvfs info;
-        return statvfs(path.c_str(), &info) == 0 ? (i64)info.f_bavail * (i64)info.f_frsize : 0;
+        return statvfs(path.c_str(), &info) == 0 ? (i64)info.f_bavail * (i64)info.f_frsize : -1;
     }
     s64 free = 0;
-    return R_SUCCEEDED(askCard(path, "free space of", [&] { return fsFsGetFreeSpace(sdCard(), FsPath("/"), &free); })) ? free : 0;
+    return R_SUCCEEDED(askCard(path, "free space of", [&] { return fsFsGetFreeSpace(sdCard(), FsPath("/"), &free); })) ? free : -1;
 }
+
+i64 freeSpace(const std::string& path) { return std::max<i64>(knownFreeSpace(path), 0); }
 
 i64 totalSpace(const std::string& path) {
     if (!onCard(path)) {

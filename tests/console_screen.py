@@ -492,6 +492,342 @@ def check_nsp_folder(keys, work, settings, source):
                 subprocess.run(['taskkill', '/PID', str(console.host.pid), '/F'], capture_output=True, stdin=subprocess.DEVNULL)
 
 
+def check_rename(keys, work, settings):
+    """A copy made here whose name isn't what File names gives it, here without the title ID, given by itself so it's ticked: M has Rename the
+    file and Rename ticked, and its Details has R. Each asks first, Esc keeps the name and Y renames it, and the file then has the name File
+    names gives it."""
+    made = [f for f in os.listdir(work) if f.endswith('[LZ4].nsp')]
+    if not made:
+        report('a compressed game to rename', False, str(os.listdir(work)))
+        return
+    folder = os.path.join(work, 'rename')
+    os.makedirs(folder, exist_ok=True)
+    copy = os.path.join(folder, 'Copy named by hand.nsp')
+    shutil.copyfile(os.path.join(work, made[0]), copy)
+    expected = re.sub(r'\[[0-9A-Fa-f]{16}\]', '', made[0])
+    with open(settings, 'w', encoding='utf-8') as f:
+        f.write('--noautoupdate=1\nwelcomed=1\nproblemsasked=1\n--noidinname=1\n')
+    console = Console(TOOL, keys, [])
+    try:
+        console.resize(900, 500)
+        console.wait_for('Drop game files or folders', 10)
+        time.sleep(0.5)
+        console.type(f'"{copy}"')
+        listed = console.wait_for('Everything 1', 30)
+        time.sleep(1)
+        console.type('m')
+        report('M has Rename the file and, as it is ticked, Rename ticked, for a copy whose name File names would change',
+               listed and console.wait_for('Rename the file', 3) and console.wait_for('Rename ticked', 1), ' / '.join(r for r in console.rows() if r))
+        console.press('esc')
+        time.sleep(0.3)
+        # Its Details has R, as they have E and V, and Esc keeps the name.
+        console.press('enter')
+        report('its Details has R to rename it', console.wait_for("What's in it", 10) and console.wait_for(chip('R', 'Rename the file'), 5),
+               ' / '.join(r for r in console.rows() if r))
+        console.type('r')
+        asked = console.wait_for('Rename this file?', 3) and console.wait_for(expected, 1)
+        console.press('esc')
+        time.sleep(0.5)
+        report('R asks first, back on the list, and Esc keeps the name', asked and os.listdir(folder) == ['Copy named by hand.nsp']
+               and not any('Rename this file?' in r for r in console.rows()), str(os.listdir(folder)) + ' / ' + ' / '.join(r for r in console.rows() if r))
+        console.type('m')
+        console.wait_for('Rename the file', 3)
+        # It has no key of its own, so the pointer goes down to it.
+        for _ in range(15):
+            if any(re.search(r'►\s+Rename the file', r) for r in console.rows()):
+                break
+            console.press('down')
+            time.sleep(0.2)
+        console.press('enter')
+        report('it asks first, with the old name and the new, Esc keeping the name and Y renaming it',
+               console.wait_for('Rename this file?', 3) and console.wait_for('Copy named by hand.nsp', 1) and console.wait_for(expected, 1)
+               and console.wait_for(chip('Esc', 'Keep the name'), 1) and console.wait_for(chip('Y', 'Rename'), 1), ' / '.join(r for r in console.rows() if r))
+        none_cut(console, 'the question about renaming')
+        console.shot('rename_question')
+        console.type('y')
+        report('Y renames the file to the name File names gives it', wait_until(lambda: os.listdir(folder) == [expected], 10), str(os.listdir(folder)))
+        console.type('q')
+        deadline = time.time() + 10
+        while console.alive() and time.time() < deadline:
+            time.sleep(0.2)
+    finally:
+        kernel32.CloseHandle(console.output)
+        kernel32.CloseHandle(console.input)
+        kernel32.FreeConsole()
+        subprocess.run(['taskkill', '/PID', str(console.pid), '/F'], capture_output=True, stdin=subprocess.DEVNULL)
+        try:
+            console.host.wait(10)
+        except subprocess.TimeoutExpired:
+            subprocess.run(['taskkill', '/PID', str(console.host.pid), '/F'], capture_output=True, stdin=subprocess.DEVNULL)
+
+
+TICKS_NOTE = ('Nothing else gets ticked by itself now.', chip('T', 'Worth it only') + ' turns that back on.')
+# What a job that makes games one with their updates says, as the Switch says it in the question before such a job.
+LATER_UPDATE = 'A later update may need the original game: keep its file.'
+
+
+def check_original(keys, work, settings, source, more):
+    """A game made one with its update keeps only the parts of the original game that update reads, and a later update can read others. A
+    job that makes games one with their updates says so once, below its games, from its start and once it's over, however many such games
+    it has."""
+    folder = os.path.join(work, 'original')
+    out = os.path.join(work, 'original_out')
+    os.makedirs(folder, exist_ok=True)
+    os.makedirs(out, exist_ok=True)
+    for path in [source, *more]:
+        shutil.copyfile(path, os.path.join(folder, os.path.basename(path)))
+    with open(settings, 'w', encoding='utf-8') as f:
+        f.write(f'--noautoupdate=1\n--nspdir={out}\nwelcomed=1\nproblemsasked=1\n--minsaving=Off\n--measure=0\n')
+    console = Console(TOOL, keys, [])
+    try:
+        console.resize(1000, 560)
+        console.wait_for('Drop game files or folders', 10)
+        time.sleep(0.5)
+        console.type(f'"{folder}"')
+        games = 1 + len(more) // 2
+        listed = wait_until(lambda: any(f'To do {games}' in r for r in console.rows()), 60)
+        time.sleep(1)
+        for _ in range(3):
+            if ticked(console) == games:
+                break
+            console.type('t')
+            wait_until(lambda: ticked(console) == games, 2)
+        console.type('c')
+        running = console.wait_for('All together', 30)
+        said = sum(LATER_UPDATE in r for r in console.rows())
+        report('a job making games one with their updates says once, below its games as it starts, that a later update may need the original game',
+               listed and running and said == 1, f'{ticked(console)} ticked; ' + ' / '.join(r for r in console.rows() if r))
+        none_cut(console, 'the note while the job runs', [r for r in console.rows() if 'later update' in r])
+        console.shot('home_original_note')
+        finished = console.wait_for(f'Compressed {games} games', 300)
+        rows = check_layout(console, 'the note once the job is over', ['hacBrewPackLZ', LATER_UPDATE])
+        report('and still once it is over', finished and sum(LATER_UPDATE in r for r in rows) == 1, ' / '.join(r for r in rows if r))
+        console.shot('home_original_note_over')
+    finally:
+        close(console)
+
+
+def close(console):
+    console.type('q')
+    deadline = time.time() + 10
+    while console.alive() and time.time() < deadline:
+        time.sleep(0.2)
+    kernel32.CloseHandle(console.output)
+    kernel32.CloseHandle(console.input)
+    kernel32.FreeConsole()
+    subprocess.run(['taskkill', '/PID', str(console.pid), '/F'], capture_output=True, stdin=subprocess.DEVNULL)
+    try:
+        console.host.wait(10)
+    except subprocess.TimeoutExpired:
+        subprocess.run(['taskkill', '/PID', str(console.host.pid), '/F'], capture_output=True, stdin=subprocess.DEVNULL)
+
+
+def resize_to_columns(console, columns, height):
+    """The window exactly so many columns wide. Its size is set in pixels, so it's found by trying."""
+    width = 760
+    for _ in range(8):
+        console.resize(width, height)
+        time.sleep(0.4)
+        now = console.size()[0]
+        if now == columns:
+            return True
+        width += round((columns - now) * width / max(now, 1)) or (1 if now < columns else -1)
+    return False
+
+
+def tick_key_says(console):
+    """What T does next, as More says it."""
+    console.type('m')
+    said = None
+
+    def found():
+        nonlocal said
+        said = next((m.group(1) for r in console.rows() if (m := re.search(r'(?:^|\s)T {2,}(Tick all|Untick all|Worth it only)', r))), None)
+        return said is not None
+    wait_until(found, 3)
+    return said
+
+
+def close_menu(console):
+    console.press('esc')
+    wait_until(lambda: not any('Analyze them again' in r or 'Clear the list' in r for r in console.rows()), 3)
+
+
+def ticked(console):
+    return sum('[x]' in r for r in console.rows())
+
+
+def game_pointed(console):
+    """The game the pointer's on: the views above the list end in arrows too."""
+    return next((r for r in console.rows() if '►' in r and ('[x]' in r or '[ ]' in r)), '')
+
+
+def check_ticks(keys, work, settings, source, more):
+    """Ticks stay yours. A game ticked by hand while others are still to be read in full says so on the line above the keys, once, with
+    Worth it only after T, the key that does it, as the keys are drawn, and all of it at 80 columns. T goes round Tick all, Untick all and
+    Worth it only, More saying which is next, keeping its place: once the list is yours Worth it only comes next, and afterwards T goes on
+    from where it was. With compression off there's no Worth it only and no note."""
+    folder = os.path.join(work, 'ticks')
+    out = os.path.join(work, 'ticks_out')
+    os.makedirs(folder, exist_ok=True)
+    os.makedirs(out, exist_ok=True)
+    for path in [source, *more]:
+        shutil.copyfile(path, os.path.join(folder, os.path.basename(path)))
+    # Two of the games save more than 47% on a first look, so they're ticked, and three less, so they're not sure yet. Thorough analysis is
+    # off for Analyze, so none is read in full, and then on, so those three are still to be read in full when one is ticked by hand.
+    with open(settings, 'w', encoding='utf-8') as f:
+        f.write(f'--noautoupdate=1\n--nspdir={out}\nwelcomed=1\nproblemsasked=1\n--minsaving=47%\n--measure=0\n')
+    log = os.path.join(work, 'ticks_screen.log')
+    os.environ['HACBREWPACKLZ_SCREEN_LOG'] = log
+    console = Console(TOOL, keys, [])
+    try:
+        console.resize(1000, 560)
+        console.wait_for('Drop game files or folders', 10)
+        time.sleep(0.5)
+        console.type(f'"{folder}"')
+        listed = wait_until(lambda: any('To do 5' in r for r in console.rows()), 60)
+        time.sleep(1)
+        console.type('a')
+        analyzed = wait_until(lambda: sum('not sure yet' in r for r in console.rows()) == 3 and ticked(console) == 2
+                              and not any('Analyzing' in r for r in console.rows()), 120)
+        report('a first look ticks two games and leaves three not sure yet', listed and analyzed, ' / '.join(r for r in console.rows() if r))
+        console.type('o')
+        for _ in range(40):
+            if any('►' in r and 'Thorough analysis' in r for r in console.rows()):
+                break
+            console.press('down')
+            time.sleep(0.15)
+        console.press('enter')
+        # On is how it starts, so it's saved as nothing.
+        wait_until(lambda: '--measure=0' not in open(settings, encoding='utf-8').read(), 3)
+        console.type('o')
+        back = wait_until(lambda: ticked(console) == 2 and any(chip('M', 'More') in r for r in console.rows()), 5)
+        report('Thorough analysis turned on in the options changes no tick', back and '--measure=0' not in open(settings, encoding='utf-8').read(),
+               ' / '.join(r for r in console.rows() if r))
+
+        # The pointer to a game not sure yet, which Space ticks while the other two are still to be read in full.
+        for _ in range(10):
+            if 'not sure yet' in game_pointed(console):
+                break
+            console.press('down')
+            wait_until(lambda: 'not sure yet' in game_pointed(console), 0.5)
+        console.type(' ')
+        noted = wait_until(lambda: all(any(said in r for r in foot(console)) for said in TICKS_NOTE), 3)
+        report('ticking a game while others are still to be read in full says so on the line above the keys', noted and ticked(console) == 3,
+               ' / '.join(foot(console)))
+        report('below the next step, which stays', any(chip('C', 'Compress 3 games') in r for r in foot(console)[:1]), ' / '.join(foot(console)))
+        frames = open(log, encoding='utf-8', newline='\n').read() if os.path.exists(log) else ''
+        report('with Worth it only after T, drawn as the keys are: coloured, not boxed', re.search(r'\x1b\[1;38;5;80m T \x1b\[0m Worth it only', frames) is not None,
+               repr(frames[frames.rfind('Worth it only') - 80:frames.rfind('Worth it only') + 20]) if 'Worth it only' in frames else 'not drawn')
+        none_cut(console, 'the note')
+        console.shot('home_ticks_note')
+        console.press('down')
+        time.sleep(0.4)
+        console.press('up')
+        time.sleep(0.4)
+        report('the note stays while the pointer moves', all(any(said in r for r in foot(console)) for said in TICKS_NOTE), ' / '.join(foot(console)))
+        at80 = resize_to_columns(console, 80, 560)
+        check_layout(console, 'the note at 80 columns', list(TICKS_NOTE))
+        report('the window is 80 columns wide for that', at80, str(console.size()))
+        none_cut(console, 'the note at 80 columns')
+        time.sleep(0.5)
+        console.shot('home_ticks_note_80')
+        # Too narrow for T, Worth it only and the rest on one row: the rest goes on the next, and nothing is cut.
+        narrow = resize_to_columns(console, 36, 560)
+        time.sleep(0.5)
+        said = foot(console)
+        report('in a window 36 columns wide, all of the note shows', narrow and all(any(part in r for r in said) for part in
+               ('Nothing else gets ticked', chip('T', 'Worth it only'), 'turns that back on.')), f'{console.size()}: ' + ' / '.join(said))
+        none_cut(console, 'the note at 36 columns')
+        console.shot('home_ticks_note_narrow')
+        console.resize(1000, 560)
+        time.sleep(0.5)
+
+        # The list is yours: Worth it only comes next, and the note goes with the next key that isn't the pointer's or Space.
+        says = tick_key_says(console)
+        report('once the list is yours, More has T for Worth it only next', says == 'Worth it only', str(says))
+        # The window shows what's drawn a moment after it's in the console.
+        time.sleep(0.5)
+        console.shot('home_ticks_menu')
+        close_menu(console)
+        report('and the note has gone', not any(TICKS_NOTE[0] in r for r in foot(console)), ' / '.join(foot(console)))
+        console.type(' ')
+        time.sleep(0.5)
+        report('unticking it again says nothing: the note is said once', ticked(console) == 2 and not any(TICKS_NOTE[0] in r for r in foot(console)),
+               ' / '.join(foot(console)))
+        says = tick_key_says(console)
+        report('Worth it only is still next, though no tick would change', says == 'Worth it only', str(says))
+        close_menu(console)
+
+        # Round T goes, each time from where it was.
+        for done, count, next_one in (('Worth it only', 2, 'Tick all'), ('Tick all', 5, 'Worth it only'), ('Worth it only', 2, 'Untick all'),
+                                      ('Untick all', 0, 'Worth it only')):
+            console.type('t')
+            changed = wait_until(lambda: ticked(console) == count, 3)
+            says = tick_key_says(console)
+            report(f'T for {done} leaves {count} ticked, and then says {next_one}', changed and says == next_one, f'{ticked(console)} ticked, then {says}')
+            close_menu(console)
+
+        # Ticks wait for measuring, which goes on behind the list, so T says to stop measuring first while it does, under the line saying
+        # what's measured. In More, T stays, its key in plain text rather than the colour of a key that does something now. Once measuring
+        # ends, the words go by themselves and T works again.
+        console.type('a')
+        measuring = console.wait_for('Measuring', 30)
+        mark = len(read_frames(log)) if os.path.exists(log) else 0
+        said = tick_key_says(console) if measuring else None
+        time.sleep(0.5)
+        menu = next((f for _, f in reversed(read_frames(log)[mark:])
+                     if re.search(r' T(?:\x1b\[0m)? +(?:\x1b\[[0-9;]*m)?(?:Tick all|Untick all|Worth it only)', f)), '')
+        report('More still has T while it measures, its key in plain text', measuring and said is not None and menu != '' and '\x1b[1;38;5;80m T\x1b[0m' not in menu,
+               f'T says {said}, {"drawn" if menu else "not drawn"}')
+        console.shot('home_t_menu_while_measuring')
+        close_menu(console)
+        if measuring:
+            console.type('t')
+        report('while games are measured, T says to stop measuring first', measuring and console.wait_for('Stop measuring first', 3), ' / '.join(foot(console)))
+        report('under the line saying what is measured, which stays', any('Measuring' in r for r in foot(console)), ' / '.join(foot(console)))
+        console.shot('home_t_while_measuring')
+        # No key from here until measuring ends, so the words have to go by themselves.
+        ended = wait_until(lambda: not any('Measuring' in r for r in console.rows()), 180)
+        report('once measuring ends by itself, the foot no longer says to stop it', ended and not any('Stop measuring first' in r for r in foot(console)),
+               ' / '.join(foot(console)))
+        console.type('t')
+        worked = wait_until(lambda: ticked(console) > 0, 5)
+        report('and T works again, saying nothing about measuring', worked and not any('Stop measuring first' in r for r in console.rows()),
+               f'{ticked(console)} ticked; ' + ' / '.join(foot(console)))
+    finally:
+        close(console)
+
+    # With compression off: no Worth it only, and no note.
+    with open(settings, 'w', encoding='utf-8') as f:
+        f.write(f'--noautoupdate=1\n--nspdir={out}\nwelcomed=1\nproblemsasked=1\n--nocompress=1\n')
+    console = Console(TOOL, keys, [])
+    try:
+        console.resize(1000, 560)
+        console.wait_for('Drop game files or folders', 10)
+        time.sleep(0.5)
+        console.type(f'"{folder}"')
+        listed = wait_until(lambda: ticked(console) > 1, 60)
+        time.sleep(1)
+        console.type(' ')
+        time.sleep(0.8)
+        report('with compression off, ticking by hand says nothing about Worth it only', listed and not any('Worth it only' in r for r in foot(console)),
+               ' / '.join(r for r in console.rows() if r))
+        said = []
+        for _ in range(3):
+            said.append(tick_key_says(console))
+            if len(said) == 1:
+                time.sleep(0.5)
+                console.shot('home_ticks_menu_no_compression')
+            close_menu(console)
+            console.type('t')
+            time.sleep(0.5)
+        report('and T goes between Tick all and Untick all only', all(s in ('Tick all', 'Untick all') for s in said) and len(set(said)) == 2, str(said))
+    finally:
+        close(console)
+    os.environ['HACBREWPACKLZ_SCREEN_LOG'] = os.path.join(work, 'screen.log')
+
+
 def main():
     global TOOL, SHOTS
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
@@ -649,6 +985,8 @@ def main():
                and console.wait_for('Check it for damage', 1) and console.wait_for('Check for a new version', 1), ' / '.join(console.rows()))
         report('taking a game off the list is in the words the Windows app and Android use', console.wait_for('Remove it from the list', 1),
                ' / '.join(console.rows()))
+        report("an original game isn't offered for renaming", not any('Rename the file' in r or 'Rename ticked' in r for r in console.rows()),
+               ' / '.join(console.rows()))
         rows = check_layout(console, 'menu', ['hacBrewPackLZ', 'Check it for damage'])
         labels = ['Details', 'Look inside', 'Extract it', 'Check it for damage', 'Remove it from the list', 'Extract them', 'Check them for damage', 'Add a path',
                   'Send to Switch', 'Clear the list', 'Log', 'Report a problem', 'Check for a new version']
@@ -719,6 +1057,8 @@ def main():
             report('while compressing, it says how far it all is', console.wait_for('Compressing 1 game', 1), ' / '.join(console.rows()))
             console.shot('job_running')
         report('compressing finishes, with what was saved', console.wait_for('Compressed 1 game', 180) and console.wait_for(' saved', 5), ' / '.join(console.rows()))
+        report('a job with no game made one with its update says nothing about a later update', not any(LATER_UPDATE in r for r in console.rows()),
+               ' / '.join(r for r in console.rows() if r))
         console.shot('job_finished')
         rows = check_layout(console, 'finished job', ['hacBrewPackLZ', 'Compressed 1 game', chip('Enter', 'Back to the list')])
         report('it says where the new files are', any('The new files are in ' in r for r in rows), ' / '.join(r for r in rows if r))
@@ -877,8 +1217,11 @@ def main():
             print(f'window closed {time.time() - started:.1f} s after the program ended')
         check_asked_once(keys, work, settings)
         check_nsp_folder(keys, work, settings, source)
+        check_rename(keys, work, settings)
         if more:
             check_notes_room(keys, work, settings, source, more)
+            check_ticks(keys, work, settings, source, more)
+            check_original(keys, work, settings, source, more)
         if failures and SHOTS and os.path.exists(screen_log):
             # What it drew, frame by frame, to work out what went wrong.
             shutil.copyfile(screen_log, os.path.join(SHOTS, 'screen.log'))

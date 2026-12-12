@@ -228,7 +228,7 @@ public sealed class GameActivity : Activity
         {
             double saved = 1 - comesTo;
             var bar = new ShareBar(this);
-            bar.Set(saved, Look.SavingColor(saved));
+            bar.Set(saved, p.Accent);
             card.AddView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Look.Dp(6)) { TopMargin = Look.Dp(10) });
         }
         _content.AddView(card, Look.Fill(0, Look.Dp(18)));
@@ -285,11 +285,16 @@ public sealed class GameActivity : Activity
             items.Add(0, 1, 0, "Extract this game");
             items.Add(0, 2, 0, "Check this game for damage");
         }
+        if (_session.RenamePlan(row.Key).Count > 0)
+            items.Add(0, 4, 0, "Rename the file");
         items.Add(0, 3, 0, "Remove it from the list");
         menu.MenuItemClick += (_, e) =>
         {
             switch (e.Item!.ItemId)
             {
+                case 4:
+                    MainActivity.AskToRename(this, _session, row.Key);
+                    break;
                 case 1:
                     Do(BatchMode.Extract);
                     break;

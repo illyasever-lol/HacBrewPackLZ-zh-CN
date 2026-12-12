@@ -209,6 +209,9 @@ internal sealed record NcaPlace(long Start, long End, byte[] FsHeader);
 internal sealed class NcaWriter(byte[] headerKey, byte[] keyAreaEncryptionKey, byte[] sectionKey, int keyGeneration, uint sdkVersion)
 {
     public const int HeaderRegionSize = 0xC00;
+    /// <summary>Where the first section starts, as in Nintendo's NCAs, with zeros between it and the header. A block NSZ keeps an NCA's first
+    /// 0x4000 bytes as they were, and Eden reads all of them as the header.</summary>
+    public const int FirstSectionStart = 0x4000;
 
     private const int SectorSize = 0x200;
     private const int ChunkSize = 1 << 20;
@@ -217,9 +220,10 @@ internal sealed class NcaWriter(byte[] headerKey, byte[] keyAreaEncryptionKey, b
 
     public static long AlignToSector(long size) => Align(size, SectorSize);
 
+    /// <summary>The encrypted header, and the zeros after it up to the first section.</summary>
     public byte[] Header(NcaContentType contentType, ulong titleId, NcaPlace?[] places, long total, RSA? signer, int contentIndex, uint? sdkOverride)
     {
-        var header = new byte[HeaderRegionSize];
+        var header = new byte[FirstSectionStart];
         var h = header.AsSpan();
         "NCA3"u8.CopyTo(h[0x200..]);
         h[0x205] = (byte)contentType;
@@ -265,7 +269,7 @@ internal sealed class NcaWriter(byte[] headerKey, byte[] keyAreaEncryptionKey, b
     public NcaInfo Write(Stream output, NcaContentType contentType, ulong titleId, NcaSection?[] sections, RSA? signer, ProgressReporter? progress,
         int contentIndex = 0, uint? sdkOverride = null)
     {
-        long position = HeaderRegionSize;
+        long position = FirstSectionStart;
         var sizes = new long[sections.Length];
         var places = new NcaPlace?[sections.Length];
         for (int i = 0; i < sections.Length; i++)
@@ -283,7 +287,7 @@ internal sealed class NcaWriter(byte[] headerKey, byte[] keyAreaEncryptionKey, b
         sha.AppendData(header);
 
         var buffer = new byte[ChunkSize];
-        long fileOffset = HeaderRegionSize;
+        long fileOffset = FirstSectionStart;
         long written = 0;
         for (int i = 0; i < sections.Length; i++)
         {
@@ -324,23 +328,23 @@ internal sealed class NcaBuilder : IByteSink
     private const int PieceSize = 1 << 20;
 
     private readonly NcaWriter _writer;
-    private readonly FileStream _output;
+    private readonly Stream _output;
     private readonly byte[] _chunk = new byte[ChunkSize];
     private readonly NcaPlace?[] _places = new NcaPlace?[4];
     private readonly List<(int size, byte[] digest)> _written = [];
     private AesCtrTransform? _ctr;
     private int _chunkUsed;
-    private long _position = NcaWriter.HeaderRegionSize;
+    private long _position = NcaWriter.FirstSectionStart;
     private long _sectionStart;
 
     public long Start { get; }
 
-    public NcaBuilder(NcaWriter writer, FileStream output)
+    public NcaBuilder(NcaWriter writer, Stream output)
     {
         _writer = writer;
         _output = output;
         Start = output.Position;
-        output.Write(new byte[NcaWriter.HeaderRegionSize]);
+        output.Write(new byte[NcaWriter.FirstSectionStart]);
     }
 
     public void Add(int index, NcaSection section)
@@ -386,8 +390,9 @@ internal sealed class NcaBuilder : IByteSink
     {
         var header = _writer.Header(contentType, titleId, _places, _position, signer, contentIndex, sdkOverride);
         _output.Flush();
+        // The zeros after the header are there already.
         _output.Position = Start;
-        _output.Write(header);
+        _output.Write(header, 0, NcaWriter.HeaderRegionSize);
         _output.Flush();
 
         var progress = new ProgressReporter("正在校验写入内容", _position);

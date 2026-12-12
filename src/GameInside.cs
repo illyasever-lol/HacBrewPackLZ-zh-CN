@@ -174,7 +174,7 @@ internal sealed class GameInside : IDisposable
                 return;
             // A DLC's data is all a DLC is, so it's called that alone.
             string own = PartName(content, section, source.Section);
-            string partName = prefix.Length == 0 ? own : own == "Data" ? prefix : $"{prefix} {own}";
+            string partName = prefix.Length == 0 ? own : own == "数据" ? prefix : $"{prefix} {own}";
             int part = _parts.Count;
             int top = FolderIn(0, partName);
             if (source.Section.FsType == NcaFsSection.FsPartition)
@@ -227,7 +227,7 @@ internal sealed class GameInside : IDisposable
         }
 
         // The parts in the same order whatever order a game keeps them in: what most of it is first, its DLC last.
-        string[] order = ["Game data", "Program", "Icons and names", "Manual", "Legal notices", "Start-up logo", "Data", "Part"];
+        string[] order = ["游戏数据", "程序文件", "图标与名称", "说明书", "法律声明", "启动图标", "数据", "第"];
         int Rank(int index)
         {
             string partName = Nodes[index].Name;
@@ -270,7 +270,7 @@ internal sealed class GameInside : IDisposable
     /// <summary>The names, the languages and the icon, from its control data, which aren't worth giving up the rest for.</summary>
     private void ReadControl(CancellationToken token)
     {
-        int control = _parts.FindIndex(p => p.Name == "Icons and names");
+        int control = _parts.FindIndex(p => p.Name == "图标与名称");
         if (control < 0)
             return;
         try
@@ -325,12 +325,12 @@ internal sealed class GameInside : IDisposable
     {
         string name = content.Type switch
         {
-            Cnmt.ContentTypeProgram => section == 1 ? "Game data" : section == 2 ? "Start-up logo" : fs.FsType == NcaFsSection.FsPartition ? "Program" : $"Part {section}",
-            Cnmt.ContentTypeControl => "Icons and names",
-            Cnmt.ContentTypeHtmlDocument => "Manual",
-            Cnmt.ContentTypeLegalInformation => "Legal notices",
-            Cnmt.ContentTypeData => "Data",
-            _ => $"Part {content.Type}",
+            Cnmt.ContentTypeProgram => section == 1 ? "游戏数据" : section == 2 ? "启动图标" : fs.FsType == NcaFsSection.FsPartition ? "程序文件" : $"第 {section} 部分",
+            Cnmt.ContentTypeControl => "图标与名称",
+            Cnmt.ContentTypeHtmlDocument => "说明书",
+            Cnmt.ContentTypeLegalInformation => "法律声明",
+            Cnmt.ContentTypeData => "数据",
+            _ => $"第 {content.Type} 部分",
         };
         return content.IdOffset != 0 ? $"{name} {content.IdOffset + 1}" : name;
     }

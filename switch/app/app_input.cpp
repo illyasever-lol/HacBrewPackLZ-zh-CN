@@ -81,8 +81,8 @@ void App::update(const InputState& input, double dt) {
                 updateMain(pressed, input, dt);
                 break;
             case Screen::Job:
-                // Half a game removed is of no use to anyone, and it doesn't take long. Fixing takes a moment a game.
-                if ((pressed & ButtonB) && !stopAsked() && _jobKind != JobKind::Removing && _jobKind != JobKind::Fixing)
+                // Half a game removed is of no use to anyone, and it doesn't take long. Fixing and renaming take a moment a game.
+                if ((pressed & ButtonB) && !stopAsked() && _jobKind != JobKind::Removing && _jobKind != JobKind::Fixing && _jobKind != JobKind::Renaming)
                     askToStop();
                 break;
             case Screen::Results:
@@ -112,7 +112,9 @@ void App::update(const InputState& input, double dt) {
         }
     }
 
-    if (!_savedTicks.empty() && _screen == Screen::Main && !_dialog && !_menu && !_afterWork && !busy())
+    // A job can change what's to be put back, so that's only looked at once none is running. Measuring and a list coming up don't hold it
+    // back: they can take hours, and the lent ticks would show all that time.
+    if (_screen == Screen::Main && !_dialog && !_menu && !_afterWork && !(_workerRunning && _jobKind != JobKind::Scanning) && !_savedTicks.empty())
         restoreTicks();
     // What came on the screen since, to move it in.
     if (_screen != _screenSeen) {
@@ -196,6 +198,14 @@ void App::showWhatsWaiting() {
         return;
     }
 
+    // Installed games the home menu has lost from its list, asked about once each time the app opens, as soon as they're found.
+    if (_screen == Screen::Main && !_missingAsked && _missingLooked) {
+        _missingAsked = true;
+        askToBringBack();
+        if (_dialog)
+            return;
+    }
+
     // Asked once, when it first matters: whether to delete files kept once they're installed.
     if (_screen == Screen::Results) {
         offerToDeleteInstalled();
@@ -206,8 +216,9 @@ void App::showWhatsWaiting() {
     // Once each time it's opened as an applet, as that's what has it short of memory, and the way round it isn't anything anyone would guess.
     if (_memoryLimited && !_appletSaid && _screen == Screen::Main) {
         _appletSaid = true;
-        showMessage("从相册启动", format("从相册启动时，本程序只能使用 %s 内存，大型游戏可能无法处理。"
-                                                  "启动任意游戏时按住 R 可打开自制程序菜单，从那里启动本程序可获得约 3 GB 内存。",
+        showMessage("从相册启动", format("从相册启动时，本程序只能使用 %s内存，\n"
+                                                  "导致大型游戏可能无法处理。启动任意游戏时按住R会进入APP模式\n"
+                                                  "自制程序菜单，从那里启动本程序可获得约3 GB内存。",
                                                   formatSize(sys::workMemory()).c_str()));
     }
 }
@@ -216,7 +227,8 @@ void App::showWhatsWaiting() {
 void App::catchUpWithDrives() {
     _drivesChanged = _platform.drivesChanged() || _drivesChanged;
     JobKind running = _jobKind;
-    bool jobRunning = running == JobKind::Compressing || running == JobKind::Extracting || running == JobKind::Checking || running == JobKind::Removing || running == JobKind::Fixing;
+    bool jobRunning = running == JobKind::Compressing || running == JobKind::Extracting || running == JobKind::Checking || running == JobKind::Removing || running == JobKind::Fixing ||
+                      running == JobKind::Renaming || running == JobKind::CardCheck;
     if (!_drivesChanged || jobRunning)
         return;
     _drivesChanged = false;
@@ -248,7 +260,8 @@ void App::catchUpWithPcs() {
         _pcsChanged = remote::peersChanged() || _pcsChanged;
     }
     JobKind running = _jobKind;
-    bool jobRunning = running == JobKind::Compressing || running == JobKind::Extracting || running == JobKind::Checking || running == JobKind::Removing || running == JobKind::Fixing;
+    bool jobRunning = running == JobKind::Compressing || running == JobKind::Extracting || running == JobKind::Checking || running == JobKind::Removing || running == JobKind::Fixing ||
+                      running == JobKind::Renaming || running == JobKind::CardCheck;
     if (!_pcsChanged || jobRunning)
         return;
     _pcsChanged = false;
@@ -701,10 +714,13 @@ App::Snapshot App::snapshot() {
     s.fitCut = _fitCut;
     s.crowded = _crowded;
     s.headings = _headings;
+    s.listTitle = _listTitle;
     s.lettersForIcons = _lettersForIcons;
     for (auto& item : _options)
         s.options.push_back(item.label + ": " + item.value());
     s.optionFocus = _optionFocus;
+    if (_optionFocus >= 0 && _optionFocus < (int)_options.size())
+        s.optionHelp = _options[(size_t)_optionFocus].help;
     if (_menu) {
         for (auto& item : _menu->items)
             s.menu.push_back(item.value ? item.label + ": " + item.value() : item.label);
@@ -795,6 +811,8 @@ App::Snapshot App::snapshot() {
             full.inDone = inViewLocked(row, View::Done);
             full.ticked = row.ticked;
             full.byHand = row.byHand;
+            full.yours = row.yours;
+            full.held = row.heldToDo;
             full.blocked = !row.blocked.empty();
             full.state = states[(int)row.state];
             ShownRow shown = shownLocked(row);
@@ -813,7 +831,7 @@ App::Snapshot App::snapshot() {
             full.notSure = row.notSure;
             full.unmeasured = unmeasuredLocked(row);
             full.measured = row.hasEstimate && row.estimate.measured;
-            full.olderCopy = row.hasEstimate && row.estimate.olderCopy;
+            full.olderCopy = row.ownCopyAgain();
             full.freedBytes = row.hasEstimate ? row.estimate.freedBytes : 0;
             full.mainFile = row.mainFile;
             full.updateFile = row.updateFile;

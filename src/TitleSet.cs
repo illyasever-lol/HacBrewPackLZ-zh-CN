@@ -29,6 +29,9 @@ internal sealed record TitleSummary(ulong TitleId, byte Type, uint Version, ulon
 
     /// <summary>What the game came to before, as a copy this tool made says. Zero if it doesn't say, as a copy from before 1.5 doesn't.</summary>
     public long OriginalBytes { get; init; }
+
+    /// <summary>Some of its game data is compressed, by anyone, which its headers say.</summary>
+    public bool Compressed { get; init; }
 }
 
 /// <summary>Where one section of a title comes from: an update's section may still read from its base game.</summary>
@@ -76,6 +79,10 @@ internal sealed class TitleJob
 {
     /// <summary>It's come up: a game compressed on its own, with its original update installed beside it, doesn't open.</summary>
     public const string UpdatesWontWork = "在已压缩的游戏上直接安装官方更新补丁会导致游戏无法启动。要装新补丁，请把补丁和已压缩的游戏一起交给本程序，它们会重新合成一个标题。";
+
+    /// <summary>Said before a job that makes a game one with its update: the game keeps only the parts of the original game that update reads,
+    /// and a later update can read others, as Orange Season 1.0.5 did over its 1.0.4 copy. The Switch says it in the job's question.</summary>
+    public const string LaterUpdateMayNeedOriginal = "A later update may need the original game: keep its file.";
 
     public required TitleItem Main { get; init; }
     public TitleItem? Update { get; init; }
@@ -145,6 +152,9 @@ internal sealed class TitleJob
 /// <summary>Opens the input files and works out which titles they hold and which update goes with which base game.</summary>
 internal sealed class TitleSet : IDisposable
 {
+    /// <summary>How an update that needs parts of the original game a compressed copy doesn't have ends what it says (FitUpdate).</summary>
+    public const string GiveOriginal = "Give the original game along with it, and they're compressed together";
+
     /// <summary>Whether this tool made each title, worked out once from its headers.</summary>
     private readonly Dictionary<TitleItem, bool> _madeHere = [];
 
@@ -177,6 +187,48 @@ internal sealed class TitleSet : IDisposable
         return made;
     }
 
+    /// <summary>The name of each title that's this tool's copy, from its own control data, worked out once: null for anything else.</summary>
+    private readonly Dictionary<TitleItem, (string? name, string? shown)> _copyNames = [];
+
+    /// <summary>What the file of this tool's copy of a game is called by these parts of a name (<see cref="FileNames.ForGame"/>), from what's in
+    /// the file itself: its name, title ID and version, and the DLC it holds. A copy is one made here, or one holding this tool's mark for the
+    /// game, as a copy of a game with nothing to compress does. Null for anything else: an original, DLC without their game, or a game with no
+    /// name, which keep the names they have.</summary>
+    public string? CopyName(TitleJob job, NameParts parts)
+    {
+        var copy = job.Main;
+        if (!job.IsBaseGame)
+            return null;
+        (string? name, string? shown) named;
+        bool known;
+        lock (_copyNames)
+            known = _copyNames.TryGetValue(copy, out named);
+        var (name, shown) = named;
+        if (!known)
+        {
+            if (IsMadeHere(copy) || MarkOf(copy) is { } mark && (mark.TitleId == 0 || mark.TitleId == copy.Meta.TitleId))
+            {
+                try
+                {
+                    var control = copy.Meta.Records.FirstOrDefault(r => r.Type == Cnmt.ContentTypeControl);
+                    if (control is not null)
+                        (name, _, shown) = ReadControl([new ContentPair(control.Type, control.IdOffset, OpenContent(copy, control), null)]);
+                }
+                catch (Exception e) when (e is ToolException or IOException or CryptographicException)
+                {
+                    // A copy whose name can't be read keeps the name its file has.
+                }
+            }
+            lock (_copyNames)
+                _copyNames[copy] = (name, shown);
+        }
+        if (name is null)
+            return null;
+        int dlc = _items.Count(i => i.Archive == copy.Archive && i.Meta.Type == Cnmt.MetaAddOnContent && i.Meta.LinkedId == copy.Meta.TitleId);
+        // Only a copy made compressing has a mark, so it was named with [LZ4] whatever compressing is set to now.
+        return FileNames.ForGame(name, copy.Meta.TitleId, copy.Meta.Version, dlc, true, parts, shown);
+    }
+
     /// <summary>A game this small with nothing else to it isn't a game, but something like a forwarder.</summary>
     private const long SmallGameBytes = 1 << 20;
 
@@ -186,6 +238,10 @@ internal sealed class TitleSet : IDisposable
     private readonly List<TitleItem> _items = [];
 
     public List<TitleJob> Jobs { get; } = [];
+
+    /// <summary>Each game's files that were read, whichever copy its jobs use.</summary>
+    public ILookup<ulong, string> FilesOf() =>
+        _items.ToLookup(i => i.Meta.Type == Cnmt.MetaApplication ? i.Meta.TitleId : i.Meta.LinkedId, i => i.Archive.FilePath);
     public List<InputIssue> Problems { get; } = [];
     public List<string> Notes { get; } = [];
 
@@ -289,13 +345,15 @@ internal sealed class TitleSet : IDisposable
         var list = new List<TitleSummary>();
         foreach (var item in _items)
         {
-            bool part = false;
+            bool part = false, compressed = false;
             string? name = null, displayVersion = null;
             byte[]? icon = null;
             foreach (var record in item.Meta.Records)
             {
                 try
                 {
+                    if (record.Type is Cnmt.ContentTypeProgram or Cnmt.ContentTypeData)
+                        compressed = compressed || OpenContent(item, record).Sections.Any(section => section is { HasCompression: true });
                     if (record.Type == Cnmt.ContentTypeProgram && item.Meta.Type == Cnmt.MetaApplication)
                         part = part || OpenContent(item, record).HoldsOnlyPart;
                     else if (record.Type == Cnmt.ContentTypeControl)
@@ -311,13 +369,13 @@ internal sealed class TitleSet : IDisposable
             {
                 var control = item.Meta.Records.FirstOrDefault(r => r.Type == Cnmt.ContentTypeControl);
                 if (control is not null)
-                    original = CopyMark.InControl(OpenContent(item, control))?.OriginalBytes ?? 0;
+                    original = CopyMark.InControl(OpenContent(item, control), item.Meta.TitleId)?.OriginalBytes ?? 0;
             }
             catch (Exception e) when (e is ToolException or IOException or CryptographicException)
             {
             }
             list.Add(new TitleSummary(item.Meta.TitleId, item.Meta.Type, item.Meta.Version, item.Meta.LinkedId, InputBytesOf(item, null), part, name, displayVersion, icon)
-                { MadeHere = IsMadeHere(item), OriginalBytes = original });
+                { MadeHere = IsMadeHere(item), OriginalBytes = original, Compressed = compressed });
         }
         return list;
     }
@@ -386,7 +444,7 @@ internal sealed class TitleSet : IDisposable
             }
             else if (!File.Exists(input))
             {
-                problems.Add(new InputIssue(input, $"'{input}' not found"));
+                problems.Add(new InputIssue(input, $"「{input}」找不到，请确认文件仍在原位置"));
             }
             else
             {
@@ -465,7 +523,7 @@ internal sealed class TitleSet : IDisposable
                     opened.Items.Add(ItemFromContents(nsp, entry));
                     continue;
                 }
-                var nca = new NcaFile(nsp.Open(entry), entry.Name, _keyset, _tickets);
+                var nca = new NcaFile(nsp.Open(entry), entry.Name, _keyset, _tickets, Path.GetFileName(nsp.FilePath));
                 var section = nca.Sections.FirstOrDefault(s => s?.FsType == NcaFsSection.FsPartition)
                     ?? throw new ToolException($"{entry.Name} has no PFS0 section");
                 var pfs = nca.OpenPfs0(section, null);
@@ -476,7 +534,7 @@ internal sealed class TitleSet : IDisposable
         }
         catch (Exception e) when (e is ToolException or IOException or UnauthorizedAccessException or CryptographicException)
         {
-            opened.Problems.Add(new InputIssue(path, $"'{Path.GetFileName(path)}': {Help.WithNextStep(e.Message)}"));
+            opened.Problems.Add(new InputIssue(path, $"'{Path.GetFileName(path)}': {Failures.Describe(e)}"));
         }
         return opened;
     }
@@ -496,7 +554,7 @@ internal sealed class TitleSet : IDisposable
                 continue;
             if (!entry.Name.EndsWith(".nca", StringComparison.OrdinalIgnoreCase))
                 throw new ToolException(why);
-            var nca = new NcaFile(nsp.Open(entry), entry.Name, _keyset, _tickets);
+            var nca = new NcaFile(nsp.Open(entry), entry.Name, _keyset, _tickets, Path.GetFileName(nsp.FilePath));
             int part = nca.ContentType == NcaContentType.Program ? 0 : nca.ContentType == NcaContentType.Control ? 1 : -1;
             if (part < 0 || entries[part] is not null || (id != 0 && id != nca.ProgramId))
                 throw new ToolException(why);
@@ -682,7 +740,8 @@ internal sealed class TitleSet : IDisposable
             notes.Insert(0, $"以 '{copyName}' 中的已压缩副本替代原始游戏，并把更新补丁 v{update.Meta.Version} 并入");
             return (job, null);
         }
-        catch (MismatchException)
+        // A copy or an update that's damaged says so, below, as it would anywhere else.
+        catch (MismatchException e) when (!e.Message.Contains("so the game is damaged") && !e.Message.Contains("so the update is damaged"))
         {
             // Most likely an update was made part of it already, and the new one is for parts of the original that it took the place of. With no
             // map of what that update kept, its file says; with one, only the original game can make up for it.
@@ -690,10 +749,11 @@ internal sealed class TitleSet : IDisposable
                 ? $"其中已含更新补丁 v{main.Meta.Version}，请把该补丁文件或原始游戏一并加入"
                 : "请把原始游戏一并加入，它们会被一起压缩";
             why = $"'{updateName}'（v{update.Meta.Version}）需要原始游戏中的部分数据，而 '{copyName}' 里的已压缩副本没有这些数据。{give}";
+
         }
         catch (Exception e) when (e is ToolException or IOException or UnauthorizedAccessException or CryptographicException)
         {
-            why = $"'{updateName}'（v{update.Meta.Version}）无法并入 '{copyName}' 中的已压缩游戏：{Help.WithNextStep(e.Message)}";
+            why = $"'{updateName}'（v{update.Meta.Version}）无法并入 '{copyName}' 中的已压缩游戏：{Failures.Describe(e)}";
         }
         // A copy that can't be read itself says so, as any other file does: the update can't go anywhere without it.
         var (alone, problem) = MakeJob(main, null);
@@ -791,11 +851,18 @@ internal sealed class TitleSet : IDisposable
         }
     }
 
-    /// <summary>The newest compressed copy, if it's at least as new as what there is to make one from, and of those one that holds the game's DLC.
-    /// One that gives way to its original (<see cref="GivesWay"/>) goes only when it's newer. Otherwise what to make one from.</summary>
+    /// <summary>The newest compressed copy, if it's at least as new as what there is to make one from, and of those one that holds the game's DLC,
+    /// then, as a copy made again sits beside the one it was made from, the one the newest version of this tool made, at the highest level, and
+    /// last the newest file. One that gives way to its original (<see cref="GivesWay"/>) goes only when it's newer. Otherwise what to make one
+    /// from.</summary>
     private (TitleItem Main, TitleItem? Update, List<string> Notes) PreferCompressed(IEnumerable<TitleItem> group, TitleItem? main, TitleItem? update, List<string> notes)
     {
-        var compressed = group.Where(IsMadeHere).OrderByDescending(i => i.Meta.Version).ThenBy(LacksDlc).ToList();
+        var made = group.Where(IsMadeHere).ToList();
+        var marks = made.ToDictionary(i => i, MarkOf);
+        var compressed = made.OrderByDescending(i => i.Meta.Version).ThenBy(LacksDlc)
+            .ThenByDescending(i => marks[i]?.MadeBy ?? "0", Comparer<string>.Create(CopyMark.CompareVersions))
+            .ThenByDescending(i => marks[i]?.Level ?? 0)
+            .ThenByDescending(i => File.GetLastWriteTimeUtc(i.Archive.FilePath)).ToList();
         uint madeFrom = Math.Max(main?.Meta.Version ?? 0, update?.Meta.Version ?? 0);
         if (compressed.Count > 0 && (main is null || compressed[0].Meta.Version > madeFrom || (compressed[0].Meta.Version == madeFrom && !GivesWay(compressed[0]))))
         {
@@ -815,6 +882,20 @@ internal sealed class TitleSet : IDisposable
                 : $"缺少部分 DLC 的已压缩副本位于「{Path.GetFileName(older.Archive.FilePath)}」。再次压缩会生成包含全部 DLC 的副本");
         }
         return (main!, update, notes);
+    }
+
+    /// <summary>What a copy's mark says, or nothing for one from before marks, or whose mark can't be read.</summary>
+    private CopyMark? MarkOf(TitleItem copy)
+    {
+        try
+        {
+            var control = copy.Meta.Records.FirstOrDefault(r => r.Type == Cnmt.ContentTypeControl);
+            return control is null ? null : CopyMark.InControl(OpenContent(copy, control), copy.Meta.TitleId);
+        }
+        catch (Exception e) when (e is ToolException or IOException or CryptographicException)
+        {
+            return null;
+        }
     }
 
     /// <summary>Whether a file holds every DLC of this game in the files, each at least as new.</summary>
@@ -871,7 +952,7 @@ internal sealed class TitleSet : IDisposable
         }
         catch (Exception e) when (e is ToolException or IOException or UnauthorizedAccessException or CryptographicException)
         {
-            return (null, new InputIssue(main.Archive.FilePath, $"'{Path.GetFileName(main.Archive.FilePath)}': {Help.WithNextStep(e.Message)}"));
+            return (null, new InputIssue(main.Archive.FilePath, $"'{Path.GetFileName(main.Archive.FilePath)}': {Failures.Describe(e)}"));
         }
     }
 
@@ -937,15 +1018,16 @@ internal sealed class TitleSet : IDisposable
     {
         string name = record.Id + ".nca";
         if (item.Archive.Find(name) is { } entry)
-            return new NcaFile(item.Archive.Open(entry), name, _keyset, _tickets);
+            return new NcaFile(item.Archive.Open(entry), name, _keyset, _tickets, Path.GetFileName(item.Archive.FilePath)) { TitleVersion = item.Meta.Version };
 
         string compressed = record.Id + ".ncz";
         if (item.Archive.Find(compressed) is not { } packed)
             throw new ToolException($"'{Path.GetFileName(item.Archive.FilePath)}' 缺少内容元数据中列出的 {name}");
+        NcaFile.Remember(compressed, Path.GetFileName(item.Archive.FilePath));
         var source = new NczSource(item.Archive.Open(packed), compressed);
         if (source.Length != record.Size)
             throw new ToolException($"{compressed} would decompress to {source.Length} bytes, but its content meta says {record.Size}. The file is damaged");
-        return new NcaFile(source, name, _keyset, _tickets);
+        return new NcaFile(source, name, _keyset, _tickets, Path.GetFileName(item.Archive.FilePath)) { TitleVersion = item.Meta.Version };
     }
 
     /// <summary>What a title's called, its icon and the version people know it by, from its control NCA.</summary>

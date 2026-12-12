@@ -122,13 +122,16 @@ internal sealed class IndirectSource : DataSource
     private readonly bool[] _fromPatch;
     private readonly long _end;
     private readonly string _name;
+    private readonly Func<long, string>? _pastEnd;
     private int _cursor;
 
-    public IndirectSource(DataSource? original, DataSource patch, byte[] table, ReadOnlySpan<byte> treeHeader, string name)
+    /// <param name="pastEnd">What it means where the update reads past the end of the base game's data, given how far it reads.</param>
+    public IndirectSource(DataSource? original, DataSource patch, byte[] table, ReadOnlySpan<byte> treeHeader, string name, Func<long, string>? pastEnd = null)
     {
         _original = original;
         _patch = patch;
         _name = name;
+        _pastEnd = pastEnd;
 
         int count = BucketTree.ReadHeader(treeHeader, name);
         _virtual = new long[count];
@@ -158,6 +161,21 @@ internal sealed class IndirectSource : DataSource
         }
     }
 
+    /// <summary>What it reads from the base game, as it was given.</summary>
+    public DataSource? Original => _original;
+
+    /// <summary>The parts a stretch of it is made of, in order: each from the base game, at Source in it, or from the update.</summary>
+    public IEnumerable<(bool FromOriginal, long Virtual, long Source, long Length)> Pieces(long offset, long length)
+    {
+        long end = Math.Min(offset + length, _end);
+        for (int entry = SortedLookup.Find(_virtual, _end, offset, 0); entry >= 0 && entry < _virtual.Length && offset < end; entry++)
+        {
+            long entryEnd = Math.Min(entry + 1 < _virtual.Length ? _virtual[entry + 1] : _end, end);
+            yield return (!_fromPatch[entry], offset, _physical[entry] + (offset - _virtual[entry]), entryEnd - offset);
+            offset = entryEnd;
+        }
+    }
+
     public override void Read(long offset, byte[] buffer, int bufferOffset, int count)
     {
         while (count > 0)
@@ -173,9 +191,21 @@ internal sealed class IndirectSource : DataSource
             if (_fromPatch[entry])
                 _patch.Read(source, buffer, bufferOffset, n);
             else if (_original is not null)
-                _original.Read(source, buffer, bufferOffset, n);
+            {
+                try
+                {
+                    _original.Read(source, buffer, bufferOffset, n);
+                }
+                // A smaller game than the one the update was made for.
+                catch (ArgumentOutOfRangeException) when (_pastEnd is not null && source + n > _original.Length)
+                {
+                    throw new MismatchException(_pastEnd(source + n));
+                }
+            }
             else
+            {
                 throw new ToolException($"{_name} needs its base game, which wasn't provided");
+            }
 
             offset += n;
             bufferOffset += n;
@@ -249,6 +279,19 @@ internal sealed class SparseSource : DataSource
             count -= n;
         }
     }
+
+    /// <summary>Whether all of a stretch of it is still here.</summary>
+    public bool Holds(long offset, long length)
+    {
+        for (long end = offset + length; offset < end;)
+        {
+            int entry = SortedLookup.Find(_virtual, _end, offset, 0);
+            if (entry < 0 || !_present[entry])
+                return false;
+            offset = entry + 1 < _virtual.Length ? _virtual[entry + 1] : _end;
+        }
+        return true;
+    }
 }
 
 internal static class SortedLookup
@@ -271,7 +314,9 @@ internal static class SortedLookup
 }
 
 /// <summary>The last level of a hash tree, checking whole blocks against their hashes as they are read.</summary>
-internal sealed class VerifiedSource(DataSource data, byte[] hashes, int blockSize, string what, string hint) : DataSource
+/// <param name="why">What a failed check comes from, given where the block is in it (or -1 for the table itself); null for a plain "The file is
+/// damaged".</param>
+internal sealed class VerifiedSource(DataSource data, byte[] hashes, int blockSize, string what, Func<long, string>? why) : DataSource
 {
     private const int WindowSize = 1 << 22;
     private const int HashSize = 0x20;
@@ -282,6 +327,17 @@ internal sealed class VerifiedSource(DataSource data, byte[] hashes, int blockSi
     private int _windowLength;
 
     public override long Length => data.Length;
+    public int BlockSize => blockSize;
+
+    /// <summary>Whether one block, read by itself, matches its hash. Reading through this checks every block of a window, not just the one.</summary>
+    public bool BlockFits(long block)
+    {
+        if ((block + 1) * HashSize > hashes.Length)
+            return false;
+        var buffer = new byte[blockSize];
+        data.Read(block * blockSize, buffer, 0, (int)Math.Min(blockSize, data.Length - block * blockSize));
+        return SHA256.HashData(buffer).AsSpan().SequenceEqual(hashes.AsSpan((int)(block * HashSize), HashSize));
+    }
 
     public override void Read(long offset, byte[] buffer, int bufferOffset, int count)
     {
@@ -306,30 +362,30 @@ internal sealed class VerifiedSource(DataSource data, byte[] hashes, int blockSi
         long start = offset / blockSize * blockSize;
         int length = (int)Math.Min(_window.Length / blockSize * blockSize, data.Length - start);
         data.Read(start, _window, 0, length);
-        Check(_window, length, start, hashes, blockSize, what, hint);
+        Check(_window, length, start, hashes, blockSize, what, why);
         _windowStart = start;
         _windowLength = length;
     }
 
-    public static void CheckBlocks(DataSource source, long start, long size, byte[] hashes, int blockSize, string what, string hint)
+    public static void CheckBlocks(DataSource source, long start, long size, byte[] hashes, int blockSize, string what, Func<long, string>? why)
     {
         var buffer = new byte[Math.Max(WindowSize / blockSize, 1) * blockSize];
         for (long done = 0; done < size;)
         {
             int n = (int)Math.Min(buffer.Length, size - done);
             source.Read(start + done, buffer, 0, n);
-            Check(buffer, n, done, hashes, blockSize, what, hint);
+            Check(buffer, n, done, hashes, blockSize, what, why);
             done += n;
         }
     }
 
     /// <summary>A short last block is hashed with zeros up to the block size, as the firmware does.</summary>
-    private static void Check(byte[] buffer, int length, long position, byte[] hashes, int blockSize, string what, string hint)
+    private static void Check(byte[] buffer, int length, long position, byte[] hashes, int blockSize, string what, Func<long, string>? why)
     {
         int blocks = (length + blockSize - 1) / blockSize;
         long firstBlock = position / blockSize;
         if ((firstBlock + blocks) * HashSize > hashes.Length)
-            throw new MismatchException($"{what}: the hash table is too short for its data, the file is damaged{hint}");
+            throw new MismatchException($"{what}: the hash table is too short for its data. {why?.Invoke(-1) ?? "The file is damaged"}");
 
         if (length % blockSize != 0)
         {
@@ -338,13 +394,13 @@ internal sealed class VerifiedSource(DataSource data, byte[] hashes, int blockSi
             Array.Clear(buffer, length, blockSize - length % blockSize);
         }
 
-        long failed = -1;
+        // The first block that fails, as the Switch engine finds it, so both work out the cause from the same block.
+        var failed = new bool[blocks];
         void CheckOne(int i)
         {
             Span<byte> hash = stackalloc byte[HashSize];
             SHA256.HashData(buffer.AsSpan(i * blockSize, blockSize), hash);
-            if (!hash.SequenceEqual(hashes.AsSpan((int)((firstBlock + i) * HashSize), HashSize)))
-                Volatile.Write(ref failed, firstBlock + i);
+            failed[i] = !hash.SequenceEqual(hashes.AsSpan((int)((firstBlock + i) * HashSize), HashSize));
         }
 
         if (blocks >= ParallelThreshold)
@@ -353,9 +409,12 @@ internal sealed class VerifiedSource(DataSource data, byte[] hashes, int blockSi
             for (int i = 0; i < blocks; i++)
                 CheckOne(i);
 
-        long bad = Volatile.Read(ref failed);
-        if (bad >= 0)
-            throw new MismatchException($"{what}: hash check failed at offset 0x{bad * blockSize:x}. The file is damaged{hint}");
+        int first = Array.IndexOf(failed, true);
+        if (first >= 0)
+        {
+            long at = (firstBlock + first) * blockSize;
+            throw new MismatchException($"{what}: hash check failed at offset 0x{at:x}. {why?.Invoke(at) ?? "The file is damaged"}");
+        }
     }
 }
 

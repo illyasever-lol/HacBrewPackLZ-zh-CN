@@ -1,5 +1,6 @@
 // The engine on a PC, with just enough of a command line to hold it against the C# tool:
-//   hbptool convert  -k keys [--nosignncasig2] [--nocompress] [--level N] [--blocksize N] [--separatedlc] --nspdir out inputs...
+//   hbptool convert  -k keys [--nosignncasig2] [--nocompress] [--level N] [--blocksize N] [--separatedlc] [--noidinname] [--noversioninname] [--versioninname V]
+//                    [--nodlccountinname] [--nolz4inname] --nspdir out inputs...
 //   hbptool analyze  -k keys inputs...
 //   hbptool extract  -k keys --outdir out inputs...
 //   hbptool build    -k keys [--nosignncasig2] [--nocompress] [--level N] [--blocksize N] --nspdir out folders...
@@ -8,6 +9,7 @@
 //   hbptool fuzz     folder rounds    (damaged copies, which must be refused or decoded without crashing)
 //   hbptool rsa      modulus exponent input oaep?   (hex, to check RSA against another implementation)
 //   hbptool listing  -k keys [whole] folders...     (how long it takes to find out what's in a folder: all of it or just what a list needs)
+//   hbptool keptcheck -k keys files...              (game data installing keeps as it's stored, read through its check, writing nothing)
 #include <algorithm>
 #include <cstdio>
 #include <map>
@@ -79,6 +81,23 @@ Args parse(int argc, char** argv) {
             a.options.minSavingPercent = atoi(value().c_str());
         else if (arg == "--separatedlc")
             a.options.dlcInGameFile = false;
+        else if (arg == "--noidinname")
+            a.options.name.titleId = false;
+        else if (arg == "--noversioninname")
+            a.options.name.version = a.options.name.readable = false;
+        else if (arg == "--versioninname") {
+            std::string choice = value();
+            for (char& c : choice)
+                c = (char)tolower((unsigned char)c);
+            if (choice != "readable" && choice != "number" && choice != "off")
+                throw ToolError("--versioninname takes Readable, Number, Off");
+            a.options.name.version = choice != "off";
+            a.options.name.readable = choice == "readable";
+        }
+        else if (arg == "--nodlccountinname")
+            a.options.name.dlcCount = false;
+        else if (arg == "--nolz4inname")
+            a.options.name.lz4 = false;
         else
             a.inputs.push_back(arg);
     }
@@ -182,7 +201,7 @@ int runTitles(const char* mode, const Args& args) {
                     contents += (int)each->contents.size();
                 sys::makeDirectories(args.nspDir);
                 TitleConverter converter(options, keyset);
-                std::string path = args.nspDir + "/" + outputFileName(*titles[0], set, options);
+                std::string path = args.nspDir + "/" + outputFileName(*titles[0], set, options, (int)titles.size() - 1);
                 NspOutput output(path, contents, 0, true, (int)titles.size());
                 for (const TitleJob* each : titles)
                     converter.run(*each, output);
@@ -436,6 +455,46 @@ int whereIs(Args args) {
     return 0;
 }
 
+/// The game data that installing a file keeps as it's stored, already compressed, read through the check that runs while it's written. It
+/// writes nothing: it's for trying that check on real games.
+int keptCheck(const Args& args) {
+    Keyset keyset;
+    keyset.load(args.keys);
+    int failures = 0;
+    for (auto& path : args.inputs) {
+        TitleSet set(keyset);
+        set.add(std::make_shared<FileArchive>(path));
+        set.group();
+        for (auto& job : set.jobs) {
+            for (auto& content : job.contents) {
+                for (int i : content.sectionsInFileOrder()) {
+                    SectionSource source = {};
+                    if (!content.sectionAt(i, source))
+                        continue;
+                    const NcaFsSection& section = *source.section;
+                    NcaContentType type = source.owner->contentType();
+                    bool gameData = type == NcaContentType::Program || type == NcaContentType::Data || type == NcaContentType::PublicData;
+                    if (!gameData || section.fsType() != NcaFsSection::FsRomFs || !section.hasCompression() || section.hasIndirect() ||
+                        section.encryption() == NcaFsSection::EncryptCtrEx)
+                        continue;
+                    double started = sys::now();
+                    try {
+                        SourcePtr checked = source.owner->openChecked(section);
+                        Bytes buffer(1 << 20);
+                        for (i64 at = 0; at < checked->length(); at += (i64)buffer.size())
+                            checked->read(at, buffer.data(), (size_t)std::min<i64>((i64)buffer.size(), checked->length() - at));
+                        printf("%s section %d: %lld bytes checked in %.1f s\n", source.owner->name().c_str(), i, (long long)checked->length(), sys::now() - started);
+                    } catch (const ToolError& e) {
+                        printf("%s section %d: FAILED: %s\n", source.owner->name().c_str(), i, e.what());
+                        failures++;
+                    }
+                }
+            }
+        }
+    }
+    return failures > 0 ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -475,6 +534,8 @@ int main(int argc, char** argv) {
             return runBuilds(mode.c_str(), parse(argc, argv));
         if (mode == "where")
             return whereIs(parse(argc, argv));
+        if (mode == "keptcheck")
+            return keptCheck(parse(argc, argv));
         if (mode == "listing") {
             Args args = parse(argc, argv);
             bool whole = !args.inputs.empty() && args.inputs[0] == "whole";

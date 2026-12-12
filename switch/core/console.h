@@ -50,6 +50,10 @@ struct InstalledGame {
     /// As stored with the game, a 256x256 JPEG.
     Bytes icon;
     std::vector<InstalledMeta> metas;
+    /// Parts the console lists for the game with nothing installed behind them, as for a game the system has archived. The console said for sure
+    /// that each isn't on its own storage or the SD card; game-card parts and parts it wouldn't answer about are never here. Swapping in a copy
+    /// leaves these out.
+    std::vector<std::pair<MetaKey, Storage>> emptyRecords;
     /// Why this game can't be touched just now, if it can't.
     std::string blocked;
     /// An official update newer than a copy this tool rebuilt went in over it, which stops it starting until compressing makes the two one.
@@ -100,11 +104,22 @@ struct VersionFigures {
     u32 required = 0;
 };
 
+/// A game, update or DLC as the content list of the storage it's installed on has it, with the game it goes with.
+struct InstalledPart {
+    MetaKey key;
+    Storage storage = Storage::None;
+    u64 applicationId = 0;
+};
+
 class ConsoleApi {
 public:
     virtual ~ConsoleApi() = default;
 
+    /// The games on the home menu's list, which is the console's own record of what's installed.
     virtual std::vector<u64> listApplications() = 0;
+    /// Everything installed on the console's own storage and the SD card, from the content list each keeps beside the home menu's. Throws if
+    /// either list is there but can't be read.
+    virtual std::vector<InstalledPart> installedParts() { return {}; }
     /// The games on the game card that's in, as the system has them while it's in: each can be read like an installed game, through its
     /// records on Storage::GameCard, and installed from there, but nothing on the card can be changed. None without a card.
     virtual std::vector<u64> cardApplications() { return {}; }
@@ -189,11 +204,24 @@ public:
     std::vector<std::string> recover();
 
 private:
+    void finishLeftOver();
+
     ConsoleApi& _console;
     std::string _journalFolder;
 };
 
 /// The content meta as the console's database holds it, made from the one in a title.
 Bytes installMetaFrom(const ContentMeta& rebuilt, const NcaInfo& metaNca);
+
+/// A game still installed that the home menu's list has lost, with what puts it back: its parts and where each is, the game first, then
+/// its update and DLC.
+struct MissingGame {
+    u64 applicationId = 0;
+    std::vector<std::pair<MetaKey, Storage>> records;
+};
+
+/// The games installed on the console or the SD card that aren't on the home menu's list, as when that list was damaged and made afresh.
+/// Only games installed themselves count: an update or DLC left behind without its game isn't something the home menu could start.
+std::vector<MissingGame> missingFromHomeMenu(ConsoleApi& console);
 
 }  // namespace hbp

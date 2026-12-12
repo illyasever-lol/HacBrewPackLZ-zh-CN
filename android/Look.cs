@@ -89,16 +89,6 @@ internal static class Look
 
     public static int Dp(float value) => (int)Math.Round(value * _density);
 
-    /// <summary>What a game saves, on its bar: one green, stronger the more it saves, as on the Switch and in the Windows app. A saving of 10% or
-    /// less is the quietest, one of 60% or more the strongest, brighter on dark and deeper on light.</summary>
-    public static Color SavingColor(double saved)
-    {
-        double strength = Math.Clamp((saved - 0.10) / 0.50, 0, 1);
-        var (quiet, strong) = P == Dark ? (Hex(0x277448), Hex(0x34C778)) : (Hex(0x84C296), Hex(0x189652));
-        byte Mix(byte a, byte b) => (byte)Math.Round(a + (b - a) * strength);
-        return new Color(Mix(quiet.R, strong.R), Mix(quiet.G, strong.G), Mix(quiet.B, strong.B));
-    }
-
     public static TextView Text(Context context, string text, float sp, Color color, bool bold = false)
     {
         var view = new TextView(context) { Text = text };
@@ -221,6 +211,25 @@ internal static class Look
     }
 
     public static LinearLayout.LayoutParams Square(int dp) => new(Dp(dp), Dp(dp));
+
+    /// <summary>A round icon button (IconButton) drawn as an outline, for one that waits for something but that people look for there: pressing
+    /// it says what to do. False draws it as it was.</summary>
+    public static void Outline(View button, bool outlined)
+    {
+        var p = P;
+        var round = new GradientDrawable();
+        round.SetShape(ShapeType.Oval);
+        round.SetColor(Color.White);
+        GradientDrawable? ring = null;
+        if (outlined)
+        {
+            ring = new GradientDrawable();
+            ring.SetShape(ShapeType.Oval);
+            ring.SetColor(Color.Transparent);
+            ring.SetStroke(Math.Max(Dp(1), 1), p.StrongBorder);
+        }
+        button.Background = new RippleDrawable(ColorStateList.ValueOf(p.Hover), ring, round);
+    }
 
     /// <summary>Greys a button out as a whole, as a filled one would otherwise look as ready as ever.</summary>
     public static void Enable(View view, bool enabled)

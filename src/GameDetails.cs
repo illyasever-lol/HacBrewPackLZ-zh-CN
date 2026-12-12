@@ -1,7 +1,7 @@
 namespace HacBrewPackLz;
 
 /// <summary>One fact on a game's Details: what it is, its value, and a word more beside it.</summary>
-internal sealed record DetailsLine(string Label, string Value, string Note = "", bool Good = false, bool Bad = false);
+internal sealed record DetailsLine(string Label, string Value, string Note = "", bool Good = false, bool Bad = false, string OpenPath = "");
 
 internal sealed record DetailsSection(string Title, List<DetailsLine> Lines);
 
@@ -21,7 +21,7 @@ internal static class GameDetails
         // What's wrong comes first, in a few words with what to do, with the full error under it.
         var wrong = new DetailsSection("问题所在", []);
         if (problem is not null)
-            wrong.Lines.Add(new("正在打开", Help.PlainReason(problem, null), problem, Bad: true));
+            wrong.Lines.Add(new("正在打开", Help.PlainReason(problem, null), Failures.Display(problem), Bad: true));
         if (inside is { KeysNewEnough: false })
             wrong.Lines.Add(new("密钥", $"你的密钥太旧：需要 {FirstSystemWith(inside.Generation)} 及更高系统版本的密钥",
                 "请升级主机系统版本，然后重新运行 Lockpick_RCM", Bad: true));
@@ -83,6 +83,7 @@ internal static class GameDetails
         if (row.IsCompressed && row.Estimate?.ByMakers != true)
             needs.Lines.Add(new("启动所需", "签名补丁", "所有压缩游戏皆如此"));
 
+
         return wrong.Lines.Count > 0 ? [wrong, inIt, place, needs, Doing(row, compressing)] : [inIt, place, needs, Doing(row, compressing)];
     }
 
@@ -96,11 +97,13 @@ internal static class GameDetails
                 row.HasUpdate ? new("正在重打包", "把更新补丁并入本体", "两个文件合为一个") : new("正在重打包", "没有收益", "没有可并入的更新补丁"),
             ]);
         }
-        var doing = new DetailsSection("压缩后", []);
+        var doing = new DetailsSection("压缩状态", []);
         if (row.IsDone(BatchMode.Convert))
-            doing.Lines.Add(new("已完成", "已在此压缩", row.OutputPath is { } output ? Path.GetFileName(output) : "", Good: true));
+            doing.Lines.Add(new("已完成", "已压缩文件存放至", row.OutputPath is { } output ? Path.GetFileName(output) : "", Good: true,
+                OpenPath: row.OutputPath ?? ""));
         else if (row.IsCompressed)
             doing.Lines.Add(new("已完成", estimate?.ByMakers == true ? "发行商已自行压缩" : "已经是压缩格式", "发送到 Switch 后按原样安装"));
+
         if (!row.IsCompressed && !row.IsDone(BatchMode.Convert))
             doing.Lines.Add(new("处理后", "启动需要签名补丁", "所有压缩游戏皆如此"));
         return doing;
@@ -125,6 +128,7 @@ internal static class GameDetails
                 return new("压缩后减少了", ProgressReporter.Format(compressed.FreedBytes), $"现在为 {ProgressReporter.Format(now)}",
                     (double)now / (now + compressed.FreedBytes));
             return new(estimate?.ByMakers == true ? "发行商压缩后为" : "压缩后为", ProgressReporter.Format(now), "", null);
+
         }
         if (estimate is null)
             return new(compressing ? "压缩可节省" : "重打包可节省", "尚未计算", "", null);
@@ -144,7 +148,8 @@ internal static class GameDetails
     {
         var notes = new List<string>();
         if (row.State == RowState.Failed && row.Failure is { Length: > 0 } failure)
-            notes.Add(Capitalized(failure));
+            foreach (string line in Failures.DisplayLines(failure))
+                notes.Add(Capitalized(line));
         if (row.NotSure)
             notes.Add(TitleRow.NotSureLong);
         notes.AddRange(row.Notes);

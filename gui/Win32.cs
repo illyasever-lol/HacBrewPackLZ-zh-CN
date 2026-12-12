@@ -212,6 +212,7 @@ internal static unsafe class Win32
     public const uint MB_ICONERROR = 0x10;
     public const uint MB_ICONWARNING = 0x30;
     public const uint MB_ICONINFORMATION = 0x40;
+    public const uint MB_DEFBUTTON2 = 0x100;
     public const int IDOK = 1;
     public const int IDCANCEL = 2;
     public const int IDYES = 6;

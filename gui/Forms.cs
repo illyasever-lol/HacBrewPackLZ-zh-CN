@@ -6,12 +6,17 @@ internal interface IFormStore
 
     /// <summary>Returns what's wrong with the value, leaving the old one in place, or null if it was taken.</summary>
     string? Set(OptionSpec option, string value);
+
+    /// <summary>What's said under an option.</summary>
+    string HelpOf(OptionSpec option);
 }
 
 /// <summary>Options that are kept between runs and used by the session.</summary>
 internal sealed class SettingsStore(Session session) : IFormStore
 {
     public string Get(string flag) => session.Settings.Get(flag);
+
+    public string HelpOf(OptionSpec option) => session.Settings.HelpOf(option);
 
     public string? Set(OptionSpec option, string value)
     {

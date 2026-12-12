@@ -49,6 +49,8 @@ internal sealed partial class Tui
         EditOption,
         ReportSaid,
         AskAboutProblems,
+        /// <summary>Rename the file or Rename ticked, asked first: Y renames, Esc keeps the names.</summary>
+        Rename,
     }
 
     private readonly Session _session = new();
@@ -66,7 +68,18 @@ internal sealed partial class Tui
     private int _promptRow;
     private int _menuSelected;
     private int _menuFirst;
+    /// <summary>What renaming the game the pointer's on and the ticked games comes to, worked out as the menu opens, and what's being asked about.</summary>
+    private IReadOnlyList<(string From, string To)> _renameOne = [], _renameTicked = [], _renaming = [];
+    private string? _renameOnly;
     private string? _message;
+    /// <summary>T was pressed while measuring: a line under the one saying what's measured says to stop it first, until a key is pressed or
+    /// measuring ends.</summary>
+    private bool _stopFirst;
+    /// <summary>The note that the list's ticks are the person's now is on the line above the keys (Session.TicksNote).</summary>
+    private bool _ticksNote;
+    /// <summary>Where T is in going round Tick all, Untick all and Worth it only, as Y on the Switch, and where it was when the list became the
+    /// person's and it went to Worth it only, to go on from there afterwards, or -1.</summary>
+    private int _tickStep, _tickSkipped = -1;
     private int _selected;
     /// <summary>The game the pointer was on when the view changed, and the line of the list it was on, to find it again in the new view.</summary>
     private string? _anchorKey;
@@ -479,7 +492,8 @@ internal sealed partial class Tui
         if (tick.Length > 0)
             line.Add(tick, Sgr.Accent);
         line.To(Columns.Name);
-        int end = c.NameEnd;
+        // A row with no sizes, a file that can't be used, has their room as well.
+        int end = cells.Now.Length + cells.After.Length + cells.Share.Length == 0 && cells.Fraction is null ? width - Margin : c.NameEnd;
         line.Add(Terminal.Fit(cells.Name, end - line.Used), cells.NameStyle);
         foreach (var (text, style) in new[] { (cells.Said, cells.SaidStyle), (cells.Faint, Sgr.Faint) })
         {
@@ -555,6 +569,7 @@ internal sealed partial class Tui
                 return [("U", "取消勾选它们"), ("R", "仍一并重打包"), ("Esc", "取消")];
             case Prompt.Menu:
                 return [("Enter", "选择"), ("Esc", "关闭")];
+
         }
 
         if (ListCount(s) == 0)
@@ -565,6 +580,7 @@ internal sealed partial class Tui
         // Only while a ticked game can use it.
         if (s.Rows.Any(r => r.Selected && r.NeedsEstimate && !r.IsCompressed))
             hints.Add(("A", "分析"));
+
         // Measuring goes on behind the list, which Esc stops.
         if (s.Activity == SessionActivity.Measuring)
             hints.Add(("Esc", "Stop measuring"));
@@ -582,7 +598,12 @@ internal sealed partial class Tui
     private static bool Blocked(SessionSnapshot s) => s.IsBusy && s.Activity != SessionActivity.Measuring;
 
     /// <summary>One thing the menu does, with the key that does it straight away from the list, if it has one.</summary>
-    private sealed record MenuChoice(string Key, string Label, Action Act);
+    private sealed record MenuChoice(string Key, string Label, Action Act)
+    {
+        /// <summary>It waits for something going on, so its key is drawn in plain text rather than the colour of a key that works now. It
+        /// still says what to do when it's pressed.</summary>
+        public bool Waits { get; init; }
+    }
 
     /// <summary>The Switch's + menu pages, side by side: the game the pointer's on, the ticked games, the list, and help.</summary>
     private sealed record MenuGroup(string Title, List<MenuChoice> Choices);
@@ -605,6 +626,7 @@ internal sealed partial class Tui
             }
             if (onGame && s.Rows[_selected].OutputPath is { } made)
                 game.Add(new("F", "在文件夹中显示", () => Explorer.Show(made)));
+
             game.Add(new("Del", "Remove it from the list", () => HandleTitlesKey(new ConsoleKeyInfo('\0', ConsoleKey.Delete, false, false, false))));
             groups.Add(new MenuGroup("此游戏", game));
         }
@@ -618,7 +640,9 @@ internal sealed partial class Tui
                 some.Add(new("", "Check them for damage", () => StartJob(_session.Check(), "Games' folders have nothing packed in them to check.")));
                 some.Add(new("", "Analyze them again", () => _session.AnalyzeAgain()));
             }
-            some.Add(new("T", ticked == s.Rows.Length ? "Untick all" : "Tick all", () => _session.SelectAll(ticked != s.Rows.Length)));
+            some.Add(new("T", TickLabel(NextTickAction(s)), CycleTicks) { Waits = s.Activity == SessionActivity.Measuring });
+            if (ticked > 0 && _renameTicked.Count > 0)
+                some.Add(new("", "Rename ticked", () => AskToRename(null)));
             if (ticked > 0)
                 some.Add(new("", "Remove them from the list", _session.RemoveTicked));
             groups.Add(new MenuGroup(ticked == 1 ? "The ticked game" : ticked > 1 ? $"The {ticked} ticked games" : "Ticked games", some));
@@ -637,6 +661,71 @@ internal sealed partial class Tui
             new("", "关于", () => OpenHelp("关于")),
         ]));
         return groups;
+    }
+
+    /// <summary>Asks before renaming the game with this key, or the ticked games, with the first file's old name and new.</summary>
+    private void AskToRename(string? only)
+    {
+        _renaming = _session.RenamePlan(only);
+        _renameOnly = only;
+        if (_renaming.Count > 0)
+            _prompt = Prompt.Rename;
+    }
+
+    private enum TickAction { All, None, WorthIt }
+
+    private static string TickLabel(TickAction action) => action switch { TickAction.All => "Tick all", TickAction.None => "Untick all", _ => Session.WorthItOnly };
+
+    /// <summary>What T does next: round Tick all, Untick all and Worth it only from where it got to, leaving out one that would change nothing,
+    /// as Y does on the Switch. On a list whose ticks are the person's, Worth it only always hands ticking back. With compression off there's
+    /// no Worth it only.</summary>
+    private TickAction NextTickAction(SessionSnapshot s)
+    {
+        // Handed back some other way, as by a list left with no games, T goes on from where it was before the list became the person's.
+        if (!s.TicksYours && _tickSkipped >= 0)
+            (_tickStep, _tickSkipped) = (_tickSkipped, -1);
+        // On a list whose ticks are the person's it's Worth it only, as the note says, compression turned on since included, as on Android.
+        if (s.TicksYours && s.WorthItChanges)
+            return TickAction.WorthIt;
+        int count = Compressing ? 3 : 2;
+        for (int i = 0; i < count; i++)
+        {
+            var action = (TickAction)((_tickStep + i) % count);
+            if (action switch { TickAction.All => !s.Rows.All(r => r.Selected), TickAction.None => s.Rows.Any(r => r.Selected), _ => s.WorthItChanges })
+                return action;
+        }
+        return (TickAction)(_tickStep % count);
+    }
+
+    /// <summary>T: does what it says next, and goes on round from there. After Worth it only, it goes on from where it was before the list
+    /// became the person's.</summary>
+    private void CycleTicks()
+    {
+        var s = _session.Snapshot();
+        // Ticks can't change while something's going on, measuring included, which goes on behind the list, so T says so then.
+        if (s.Rows.Length > 0 && s.Activity == SessionActivity.Measuring)
+            _stopFirst = true;
+        if (s.Rows.Length == 0 || s.Activity != SessionActivity.Idle)
+            return;
+        var action = NextTickAction(s);
+        _tickStep = action == TickAction.WorthIt && _tickSkipped >= 0 ? _tickSkipped : ((int)action + 1) % (Compressing ? 3 : 2);
+        _tickSkipped = -1;
+        if (action == TickAction.WorthIt)
+            _session.TickWorthIt();
+        else
+            TicksTaken(s, _session.SelectAll(action == TickAction.All));
+    }
+
+    /// <summary>After a tick by hand, Tick all or Untick all: once that's made the list's ticks the person's, T offers Worth it only next, as Y
+    /// does on the Switch, and the note about it goes up when it's due.</summary>
+    private void TicksTaken(SessionSnapshot before, bool noteDue)
+    {
+        if (!before.TicksYours && Compressing && _session.Snapshot().TicksYours)
+        {
+            _tickSkipped = _tickStep;
+            _tickStep = (int)TickAction.WorthIt;
+        }
+        _ticksNote |= noteDue;
     }
 
     /// <summary>Starts a job on the ticked games, which shows on the list, or says why it didn't start.</summary>
@@ -720,7 +809,7 @@ internal sealed partial class Tui
                         line.To(x - Margin).Add(chosen ? Terminal.Pointer.ToString() : " ", Sgr.Accent).To(x);
                         // In a column of their own, which says they're keys: boxed, one under another, they'd run together into one grey bar.
                         if (choice.Key.Length > 0)
-                            line.Add($" {choice.Key}", Sgr.AccentStrong);
+                            line.Add($" {choice.Key}", choice.Waits ? "" : Sgr.AccentStrong);
                         line.To(x + KeyWidth).Add(choice.Label, chosen ? Sgr.Strong : "");
                     }
                     x += widths[g] + Gap;
@@ -935,7 +1024,7 @@ internal sealed partial class Tui
                 string said = !Compressing ? "repacked" : saved > 0 ? $"compressed, {ProgressReporter.Format(saved)} saved" : "compressed";
                 double done = Saving(row.InputBytes, row.OutputBytes);
                 return new Cells(mark, Sgr.Accent, row.Name, nameStyle, said, Sgr.Good, row.Detail, now, ProgressReporter.Format(row.OutputBytes), Sgr.Good,
-                    Percent(row.InputBytes, row.OutputBytes), Sgr.GoodStrong, done, Sgr.Saving(done));
+                    Percent(row.InputBytes, row.OutputBytes), Sgr.GoodStrong, done, Sgr.Accent);
             }
         }
         // On Done, each game says what's become of it: that it saves nothing worth it goes without saying there, as that's why it's on Done,
@@ -943,15 +1032,15 @@ internal sealed partial class Tui
         if (_session.Snapshot().View == GamesShown.Done && (row.IsCompressed || row.BelowMinimum is not null))
         {
             long freed = row.Freed;
-            string by = row.Estimate?.ByMakers == true ? "compressed by its developer" : "";
             // What it was, in words where a copy doesn't know; what one settled here without being compressed freed is nothing.
             string was = freed > 0 ? ProgressReporter.Format(row.InputBytes + freed) : row.IsCompressed ? "Not known" : now;
             string freedSaid = freed > 0 ? ProgressReporter.Format(freed) : row.IsCompressed ? "Not known" : "Nothing";
-            return new Cells(mark, Sgr.Accent, row.Name, nameStyle, by, Sgr.Good, row.Detail, was, now, on ? "" : Sgr.Dim,
+            return new Cells(mark, Sgr.Accent, row.Name, nameStyle, "", Sgr.Good, row.Detail, was, now, on ? "" : Sgr.Dim,
                 freedSaid, freed > 0 ? Sgr.GoodStrong : Sgr.Dim, null, "");
         }
-        // Why it's unticked, when the minimum saving left it out, comes before what it is.
-        string reason = row.BelowMinimum ?? "";
+        // Why it's unticked, when the minimum saving left it out, comes before what it is, and so does what making a compressed game again
+        // comes to.
+        string reason = row.BelowMinimum ?? row.AgainNote;
         // Sure to save nothing: the size it stays at, and that in words, rather than 0% or a hair over its size. Beside what compressing it
         // freed, "Nothing" alone would read as if it had saved nothing. The reason says why.
         Cells Nothing() => new(mark, Sgr.Accent, row.Name, nameStyle, reason, Sgr.Warn, row.Detail, now, now, on ? "" : Sgr.Dim,
@@ -968,13 +1057,13 @@ internal sealed partial class Tui
         bool grows = estimate.SavedBytes < 0;
         string shareStyle = !on ? Sgr.Faint : grows ? Sgr.WarnStrong : Sgr.GoodStrong;
         double saving = Saving(estimate.InputBytes, estimate.MostBytes);
-        return new Cells(mark, Sgr.Accent, row.Name, nameStyle, reason, Sgr.Warn, row.Detail, now, after, on ? "" : Sgr.Dim,
-            Percent(estimate.InputBytes, estimate.MostBytes), shareStyle, saving, on ? Sgr.Saving(saving) : Sgr.Faint);
+        return new Cells(mark, Sgr.Accent, row.Name, nameStyle, reason, reason == TitleRow.SmallerAgain ? Sgr.Dim : Sgr.Warn, row.Detail, now, after, on ? "" : Sgr.Dim,
+            Percent(estimate.InputBytes, estimate.MostBytes), shareStyle, saving, !on ? Sgr.Faint : row.BelowMinimum is not null ? Sgr.Warn : Sgr.Accent);
     }
 
     /// <summary>A file that can't be used, which can be read below the list and in full with I, and taken off the list.</summary>
     private static Cells IssueCells(InputIssue issue, bool chosen) =>
-        new(chosen ? Terminal.Pointer.ToString() : "!", chosen ? Sgr.Accent : Sgr.Warn, issue.Message, chosen ? Sgr.Strong : Sgr.Warn, "", "", "", "", "", "", "", "", null, "");
+        new(chosen ? Terminal.Pointer.ToString() : "!", chosen ? Sgr.Accent : Sgr.Warn, Help.IssueLine(issue), chosen ? Sgr.Strong : Sgr.Warn, "", "", "", "", "", "", "", "", null, "");
 
     private static string Percent(long before, long after)
     {
@@ -1001,6 +1090,12 @@ internal sealed partial class Tui
                 return [.. Wrapped(OptionCatalog.ProblemsQuestion, width, Sgr.Strong), .. Wrapped(OptionCatalog.ProblemsExplained, width, Sgr.Dim)];
             case Prompt.Menu:
                 return [""];
+            case Prompt.Rename:
+            {
+                var (from, to) = _renaming[0];
+                return [.. Wrapped(Session.RenameQuestion(_renaming.Count), width, Sgr.Strong), .. Wrapped(Path.GetFileName(from), width, Sgr.Dim),
+                    .. Wrapped($"to {Path.GetFileName(to)}", width, Sgr.Dim)];
+            }
             case Prompt.NoUpdate:
             {
                 int count = _session.TickedWithoutUpdate().Length;
@@ -1016,6 +1111,9 @@ internal sealed partial class Tui
                 lines.AddRange(Wrapped(parts[i], width, i == 0 ? Sgr.Warn : Sgr.Dim));
             return lines;
         }
+        // Gone once ticking is handed back, or anything starts.
+        _ticksNote &= s.TicksYours && !s.IsBusy;
+        _stopFirst &= s.Activity == SessionActivity.Measuring;
 
         var line = new Line(width).To(Margin);
         switch (s.Activity)
@@ -1029,6 +1127,9 @@ internal sealed partial class Tui
                 line.Add(s.CurrentCount > 0 ? $"{what} {s.CurrentIndex} of {s.CurrentCount}: {s.CurrentTitle}" : what + Terminal.Ellipsis, Sgr.Accent);
                 if (s.Progress is { Total: > 0 } p)
                     Measure(line, c, (double)p.Done / p.Total, Sgr.AccentStrong, Sgr.Accent);
+                // Under it, after T while measuring, that ticks wait for it.
+                if (_stopFirst)
+                    return [line.ToString(), .. Wrapped(Session.StopMeasuringFirst, width, Sgr.Warn)];
                 return [line.ToString()];
             }
             case SessionActivity.Sending:
@@ -1042,9 +1143,26 @@ internal sealed partial class Tui
         }
 
         var foot = NextLines(s, width, c);
+        // Below the next step, which stays where it is.
+        if (_ticksNote)
+            foot.AddRange(TicksNoteLines(width));
         if (s.UpdateNote is { } note)
             foot.AddRange(Wrapped(note, width, Sgr.Accent));
         return foot;
+    }
+
+    /// <summary>The note that the list's ticks are the person's now, as the Switch says it: Worth it only comes after T, the key that does it,
+    /// drawn as this line draws a key, then the rest of the sentence. In a window too narrow for that on one row, the rest goes on the next.</summary>
+    private static List<string> TicksNoteLines(int width)
+    {
+        string note = Session.TicksNote;
+        int at = note.IndexOf(Session.WorthItOnly, StringComparison.Ordinal);
+        var named = Cap("T", Session.WorthItOnly, next: false);
+        (string text, string style)[] rest = [(note[(at + Session.WorthItOnly.Length)..], Sgr.Dim)];
+        var first = Words(note[..at].TrimEnd(), Sgr.Strong);
+        bool together = Margin + named.Concat(rest).Sum(p => Terminal.DisplayWidth(p.text)) <= width - Margin;
+        var lines = together ? Flow(width, 0, first, [.. named, .. rest]) : Flow(width, 0, first, named, Words(rest[0].text.TrimStart(), Sgr.Dim));
+        return lines.Select(l => l.ToString()).ToList();
     }
 
     /// <summary>How much of something as a number and a bar, in the columns the games' savings are in.</summary>
@@ -1077,15 +1195,15 @@ internal sealed partial class Tui
             // What they're sure to save goes under the column that says so.
             long after = toDo.Sum(r => r.SureAfterBytes!.Value);
             var lines = Flow(width, MeasureRoom(c, width), compress, Words($"{ProgressReporter.Format(before)} to {ProgressReporter.Format(after)}"));
-            Measure(lines[0], c, Saving(before, after), after <= before ? Sgr.GoodStrong : Sgr.WarnStrong, Sgr.Good);
+            Measure(lines[0], c, Saving(before, after), after <= before ? Sgr.GoodStrong : Sgr.WarnStrong, Sgr.Accent);
             return Done(lines);
         }
         if (SendNext(s))
             return Done(Flow(width, 0, Cap("S", "发送到 Switch", next: true), Words("the Switch installs the ticked games from this PC", Sgr.Dim)));
         // Games a first look isn't sure of aren't ticked, and may save more than it seems: a thorough analysis reads them in full, and ticks the
-        // ones worth it.
+        // ones worth it, until the ticks are the person's.
         // On Done with nothing ticked, what compressing them came to, as on the Switch and in the Windows app.
-        int compressed = s.View == GamesShown.Done && s.Job is null ? s.Rows.Count(r => r.IsCompressed || r.IsDone(BatchMode.Convert)) : 0;
+        int compressed = s.View == GamesShown.Done && s.Job is null ? s.CompressedCount : 0;
         if (compressed > 0 && !s.Rows.Any(r => r.Selected))
         {
             long freedAll = s.Rows.Sum(r => r.State == RowState.Done && r.OutputBytes < r.InputBytes ? r.InputBytes - r.OutputBytes : r.Freed);
@@ -1095,6 +1213,7 @@ internal sealed partial class Tui
         if (s.Rows.Length > 0 && !s.Rows.Any(r => r.Selected))
             return Done(Flow(width, 0, Words("未勾选任何游戏", Sgr.Strong),
                 Words(NotSureCount(s) is var notSure && notSure > 0 ? $"{Games(notSure)} not sure yet may save more: tick one, or let Thorough analysis read them" : "Space ticks the game the pointer's on", Sgr.Dim)));
+
         if (s.Summary is not null)
             return Done(Flow(width, 0, Words(s.Summary, Sgr.For(s.SummaryLevel))));
         if (s.Rows.Length > 0)
@@ -1139,10 +1258,11 @@ internal sealed partial class Tui
         var foot = JobFooter(s, width, c);
         int footer = height - 3 - foot.Count - hints.Count;
 
-        // Once it's over, below the games and wrapped rather than cut short: why the one the pointer's on couldn't be done or was left out,
-        // then where the new files are and what to know about them.
+        // Below the games and wrapped rather than cut short, with room kept for it however many games there are: from the start, what's said
+        // first, and once it's over, why the one the pointer's on couldn't be done or was left out, then where the new files are and what to
+        // know about them.
         _jobSelected = Math.Clamp(_jobSelected, 0, Math.Max(s.Rows.Length - 1, 0));
-        var below = job.Running ? [] : JobNotes(s, width);
+        var below = JobNotes(s, width);
         int visible = Math.Max(footer - rows.Count - (below.Count > 0 ? below.Count + 1 : 0), Math.Min(s.Rows.Length, 3));
         // While it runs, the game being done stays in view.
         int working = Array.FindIndex(s.Rows, r => r.State == RowState.Working);
@@ -1228,18 +1348,19 @@ internal sealed partial class Tui
                 return new Cells("×", Sgr.Bad, row.Name, nameStyle, "damaged", Sgr.Bad, "", now, "", "", "", "", null, "");
             case RowState.Done:
                 return new Cells("■", Sgr.Good, row.Name, nameStyle, job.Running ? "done" : "", Sgr.Good, row.Detail, now, ProgressReporter.Format(row.OutputBytes), "",
-                    Percent(row.InputBytes, row.OutputBytes), job.Repacking ? Sgr.Dim : Sgr.GoodStrong, Saving(row.InputBytes, row.OutputBytes), Sgr.Good);
+                    Percent(row.InputBytes, row.OutputBytes), job.Repacking ? Sgr.Dim : Sgr.GoodStrong, Saving(row.InputBytes, row.OutputBytes), Sgr.Accent);
             case RowState.Failed:
                 return new Cells("×", Sgr.Bad, row.Name, nameStyle, "未完成", Sgr.Bad, "", now, "", "", "", "", null, "");
         }
         if (job.Running)
             return new Cells("·", Sgr.Faint, row.Name, Sgr.Dim, "waiting", Sgr.Faint, "", now, "", "", "", "", null, "");
         string? reason = row.BelowMinimum ?? (row.IsCompressed ? "已压缩" : null);
+
         return new Cells("·", Sgr.Faint, row.Name, nameStyle, reason is null ? "not done" : "left out", reason is null ? Sgr.Dim : Sgr.Warn, "", now, "", "", "", "", null, "");
     }
 
-    /// <summary>Below a job's games once it's over: why the one the pointer's on wasn't done, then what went wrong with the job as a whole,
-    /// if anything did, and then where the new files are and what to know about them.</summary>
+    /// <summary>Below a job's games: while it runs, only what it says from its start. Once it's over, why the one the pointer's on wasn't
+    /// done, then what went wrong with the job as a whole, if anything did, and then what it says, such as where the new files are.</summary>
     private List<(string text, string style)> JobNotes(SessionSnapshot s, int width)
     {
         var job = s.Job!;
@@ -1249,6 +1370,12 @@ internal sealed partial class Tui
             foreach (string row in Terminal.Wrap(text, width - Margin * 2))
                 lines.Add((row, style));
         }
+        if (job.Running)
+        {
+            if (job.Said.Length > 0)
+                Say(string.Join(" ", job.Said), Sgr.Dim);
+            return lines;
+        }
         if (_jobSelected < s.Rows.Length)
         {
             var row = s.Rows[_jobSelected];
@@ -1257,7 +1384,7 @@ internal sealed partial class Tui
                 Say($"{row.Name}: {Help.PlainReason(failure, null)}", Sgr.Bad);
                 Say(failure, Sgr.Dim);
             }
-            else if (row.State == RowState.Ready && (row.BelowMinimum ?? (row.IsCompressed ? "it's already compressed" : null)) is { } reason)
+            else if (row.State == RowState.Ready && row.LeftOut is { } reason)
                 Say($"{row.Name} was left out: {reason}", Sgr.Warn);
         }
         // What stopped the job as a whole, rather than one of its games.
@@ -1611,7 +1738,8 @@ internal sealed partial class Tui
         // The description of the chosen option wraps, with room for the longest one so the list doesn't jump about
         // while moving through it, as long as at least a few options still show. A blank row keeps it apart from them.
         int textWidth = width - Margin * 2;
-        int describeRows = _options.Max(o => Terminal.Wrap(o.Help, textWidth).Count);
+        List<string> Described(OptionSpec o) => _session.Settings.HelpOf(o).Split('\n').SelectMany(line => Terminal.Wrap(line, textWidth)).ToList();
+        int describeRows = _options.Max(o => Described(o).Count);
         describeRows = Math.Clamp(describeRows, 1, Math.Max(1, height - rows.Count - 8));
         int footer = height - 4 - describeRows;
         int visible = Math.Max(footer - 1 - rows.Count, 1);
@@ -1621,7 +1749,7 @@ internal sealed partial class Tui
         rows.AddRange(body.Skip(first).Take(visible).Select(b => b.row));
         Pad(rows, footer);
 
-        var description = Terminal.Wrap(_options[_optionSelected].Help, textWidth);
+        var description = Described(_options[_optionSelected]);
         for (int i = 0; i < describeRows; i++)
         {
             string text = i < describeRows - 1 || description.Count <= describeRows
@@ -1746,9 +1874,11 @@ internal sealed partial class Tui
 
         Paragraph("1. 把游戏文件或文件夹拖到本窗口，或按 P 键输入路径；文件夹会被搜索游戏。");
         Paragraph("2. Press A to see how much each game would save. Only the ones worth it stay ticked, and Space ticks or unticks the one the pointer is on.");
-        Paragraph("3. Press C to compress the ticked games. While it works, only those games show, and then what came of each. Enter goes back to the list, where the ones compressed are under Done. The new files go beside the originals, ending in [LZ4].nsp.");
+        Paragraph("3. Press C to compress the ticked games. While it works, only those games show, and then what came of each. Enter goes back to the list, where the ones compressed are under Done. The new files go beside the originals.");
         lines.Add(("", UiLevel.Info));
         Paragraph("Left and right go between To do, Done and Everything. Enter opens the Details of the game the pointer's on, with what can be done to it: L looks inside it, E extracts it, and V checks it for damage. D shows the log of the last job, and O the options. Everything else is under More, M: what to do with the ticked games, sending games to a Switch, and this help. The letter beside each one also works by itself.");
+        lines.Add(("", UiLevel.Info));
+        Paragraph("For a copy this app made whose name isn't the one File names gives it, More has Rename the file, as R does on its Details, and Rename ticked does the same for the ticked games. Y renames, and Esc keeps the name.");
         lines.Add(("", UiLevel.Info));
         foreach (var topic in Help.Topics)
         {
@@ -1909,6 +2039,12 @@ internal sealed partial class Tui
                     _prompt = Prompt.None;
                 }
                 return;
+            case Prompt.Rename:
+                if (key.Key == ConsoleKey.Y)
+                    _session.Rename(_renameOnly);
+                if (key.Key is ConsoleKey.Y or ConsoleKey.N or ConsoleKey.Escape)
+                    _prompt = Prompt.None;
+                return;
             case Prompt.NoUpdate:
                 if (key.Key == ConsoleKey.U)
                     _session.UntickWithoutUpdate();
@@ -2058,6 +2194,11 @@ internal sealed partial class Tui
     {
         var snapshot = _session.Snapshot();
         _message = null;
+        _stopFirst = false;
+        // The note about ticks stays while the pointer moves and games are ticked one after another, and goes with any other key.
+        if (key.Key is not (ConsoleKey.UpArrow or ConsoleKey.DownArrow or ConsoleKey.PageUp or ConsoleKey.PageDown or ConsoleKey.Home or ConsoleKey.End
+            or ConsoleKey.Spacebar))
+            _ticksNote = false;
         if (snapshot.ShowingJob)
         {
             HandleJobViewKey(key, snapshot);
@@ -2117,10 +2258,10 @@ internal sealed partial class Tui
                     _message = snapshot.Rows.Any(r => r.Selected) ? "这些都已有分析结果。" : "尚未勾选任何游戏，请按空格键勾选。";
                 break;
             case ConsoleKey.Spacebar when _selected < snapshot.Rows.Length:
-                _session.Toggle(snapshot.Rows[_selected]);
+                TicksTaken(snapshot, _session.Toggle(snapshot.Rows[_selected]));
                 break;
             case ConsoleKey.T when snapshot.Rows.Length > 0:
-                _session.SelectAll(!snapshot.Rows.All(r => r.Selected));
+                CycleTicks();
                 break;
             case ConsoleKey.Delete when _selected < snapshot.Rows.Length:
                 _session.Remove(snapshot.Rows[_selected]);
@@ -2150,6 +2291,8 @@ internal sealed partial class Tui
             case ConsoleKey.M:
                 _prompt = Prompt.Menu;
                 _menuSelected = _menuFirst = 0;
+                _renameOne = _selected < snapshot.Rows.Length ? _session.RenamePlan(snapshot.Rows[_selected].Key) : [];
+                _renameTicked = _session.RenamePlan();
                 break;
             case ConsoleKey.X:
                 _session.RemoveAll();

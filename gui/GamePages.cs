@@ -17,12 +17,14 @@ internal sealed class DetailsPage : Page
     private readonly Button _extract;
     private readonly Button _look;
     private readonly Button _more;
-    private int _scroll;
+    private readonly ScrollMath _scroll = new();
+    private readonly ScrollStrip _scrollBar;
     private int _content;
-    private int _room;
+    private int _outside;
     private Picture? _icon;
     private byte[]? _iconFrom;
     private Rect _card;
+    private readonly OutputLink _outputLink; // v33 修订3：让已压缩输出文件名可点击打开所在文件夹
 
     public DetailsPage(MainWindow window, Session session, string key, InsideReader? reader = null) : base(window)
     {
@@ -38,6 +40,9 @@ internal sealed class DetailsPage : Page
         _check = Add(new Button("检查损坏", ButtonStyle.Ghost, () => Do(BatchMode.Check)));
         _more = Add(new Button("", ButtonStyle.Ghost, ShowMore, Glyph.More));
         _compress = Add(new Button("压缩此游戏", ButtonStyle.Primary, () => Do(BatchMode.Convert)));
+        _scrollBar = Add(new ScrollStrip(_scroll));
+        _scrollBar.Visible = false;
+        _outputLink = Add(new OutputLink());
     }
 
     public override string Title => "详细信息";
@@ -57,6 +62,7 @@ internal sealed class DetailsPage : Page
             yield return ("details_figure", _card, $"{figure.Label} {figure.Big}");
             foreach (var section in GameDetails.Sections(row, _reader?.Inside, _reader?.Problem, Compressing))
                 yield return ($"details_{section.Title.Replace(' ', '_')}", _card, string.Join("; ", section.Lines.Select(l => $"{l.Label}: {l.Value}")));
+            yield return ("details_scroll", _card, $"{_scroll.Offset} {_scroll.Max} {_outside}");
         }
     }
 
@@ -91,6 +97,7 @@ internal sealed class DetailsPage : Page
         if (Row(_session.Snapshot()) is { OutputPath: { } output })
             items.Add(("在文件夹中显示", Glyph.FolderOpen, () => Explorer.Show(output)));
         items.Add(("从列表中移除", Glyph.Close, () =>
+
         {
             if (Row(_session.Snapshot()) is { } row)
             {
@@ -109,12 +116,15 @@ internal sealed class DetailsPage : Page
             OpenInside();
             return true;
         }
-        return false;
+        if (!_scroll.Key(key, S(48)))
+            return false;
+        Window.Relayout();
+        return true;
     }
 
     public override void OnWheel(int delta)
     {
-        _scroll = Math.Clamp(_scroll - delta * S(48) / 120, 0, Math.Max(_content - _room, 0));
+        _scroll.ScrollBy(-delta * S(48) / 120);
         Window.Invalidate();
     }
 
@@ -165,6 +175,8 @@ internal sealed class DetailsPage : Page
         _compress.Enabled = free;
         _more.Visible = row is not null;
         PlaceBarButtons(bar, _compress, _check, _extract, _look, _more);
+        // 透明命中层覆盖卡片区，右侧留出滚动条的位置。
+        _outputLink.Bounds = new Rect(card.X, card.Y, card.W - S(20), card.H);
     }
 
     public override void Paint(Gfx g, Rect card, Rect bar)
@@ -178,6 +190,7 @@ internal sealed class DetailsPage : Page
             return;
         }
         var inside = _reader?.Inside;
+        _outputLink.Clear(); // v33 修订3：每次重绘重新登记可点击的输出文件名区域
 
         // The game, on the left: its icon, its name, who made it, and at the bottom the figure that decides, with a bar for what it saves.
         var left = new Rect(card.X + S(16), card.Y + S(16), S(250), card.H - S(32));
@@ -229,19 +242,19 @@ internal sealed class DetailsPage : Page
             double saved = 1 - comesTo;
             var track = new Rect(x, fy + S(6), inner, S(6));
             g.FillRound(track, track.H / 2f, p.Border);
-            g.FillRound(track with { W = Math.Max(track.H, (int)Math.Round(track.W * Math.Min(saved, 1))) }, track.H / 2f, SavingColor.For(saved));
+            g.FillRound(track with { W = Math.Max(track.H, (int)Math.Round(track.W * Math.Min(saved, 1))) }, track.H / 2f, p.Accent);
         }
         g.ResetClip();
 
         // Its facts, on the right, in two columns where there's room for them, then what's good to know across both.
         var right = new Rect(left.Right + S(28), card.Y + S(18), card.Right - left.Right - S(28) - S(24), card.H - S(36));
-        _room = right.H;
+        _scroll.Measure(_content, right.H);
         var sections = GameDetails.Sections(row, inside, _reader?.Problem, Compressing);
         int labels = sections.SelectMany(x2 => x2.Lines).Max(l => Window.TextWidth(l.Label, Fonts.Body)) + S(20);
         bool two = right.W >= S(720);
         int column = two ? (right.W - S(36)) / 2 : right.W;
         g.Clip(right);
-        int[] tops = [right.Y - _scroll, right.Y - _scroll];
+        int[] tops = [right.Y - _scroll.Offset, right.Y - _scroll.Offset];
         for (int i = 0; i < sections.Count; i++)
         {
             int at = two && i >= 2 ? 1 : 0;
@@ -261,14 +274,12 @@ internal sealed class DetailsPage : Page
             }
         }
         g.ResetClip();
-        _content = bottom + _scroll - right.Y;
-        if (_content > _room)
-        {
-            // How much more there is, as a thin bar along its right edge.
-            int thumb = Math.Max(right.H * right.H / _content, S(24));
-            int travel = right.H - thumb;
-            g.FillRound(new Rect(card.Right - S(10), right.Y + travel * _scroll / Math.Max(_content - _room, 1), S(4), thumb), S(2), p.StrongBorder);
-        }
+        _content = bottom + _scroll.Offset - right.Y;
+        _scroll.Measure(_content, right.H);
+        // How much more there is, as a thin bar along its right edge that can be dragged.
+        _scrollBar.Bounds = new Rect(card.Right - S(20), right.Y, S(14), right.H);
+        _scrollBar.Visible = _scroll.Max > 0;
+        _outside = new[] { left, right, _scrollBar.Bounds }.Count(r => r.X < card.X || r.Y < card.Y || r.Right > card.Right || r.Bottom > card.Bottom);
     }
 
     /// <summary>One of the four places: its name, then each fact with its label in a column, its value, and a word more under it.</summary>
@@ -288,12 +299,34 @@ internal sealed class DetailsPage : Page
             if (line.Note.Length > 0)
             {
                 int noteHeight = Window.TextHeight(line.Note, Fonts.Small, valueWidth);
-                g.Text(line.Note, new Rect(x + labels, y, valueWidth, noteHeight), Fonts.Small, p.Faint, TextFlags.Wrapped);
+                var noteRect = new Rect(x + labels, y, valueWidth, noteHeight);
+                g.Text(line.Note, noteRect, Fonts.Small, line.OpenPath.Length > 0 ? p.Accent : p.Faint, TextFlags.Wrapped);
+                // v33 修订3：已压缩输出文件名可点击打开所在文件夹。
+                if (line.OpenPath.Length > 0)
+                    _outputLink.Set(noteRect, line.OpenPath);
                 y += noteHeight;
             }
             y += S(6);
         }
         return y;
+    }
+}
+
+/// <summary>v33 修订3：详情卡片上的透明命中层，让「已压缩文件存放至」下的文件名可点击打开所在文件夹。</summary>
+internal sealed class OutputLink : Widget
+{
+    private Rect _area;
+    private string _path = "";
+
+    public void Clear() { _area = default; _path = ""; }
+    public void Set(Rect area, string path) { _area = area; _path = path; }
+
+    public override void Paint(Gfx g) { }
+
+    public override void MouseDown(int x, int y)
+    {
+        if (_path.Length > 0 && _area.Contains(x, y))
+            Explorer.Show(_path);
     }
 }
 
@@ -308,6 +341,9 @@ internal sealed class InsidePage : Page
     private readonly InsideReader _reader;
     private bool _keepReader;
     private readonly InsideView _view;
+    private readonly ScrollStrip _listBar;
+    private readonly InsidePreview _preview;
+    private readonly ScrollStrip _previewBar;
     private readonly TextField _find;
     private readonly Button _save;
     private readonly Button _bytes;
@@ -320,7 +356,12 @@ internal sealed class InsidePage : Page
         _key = key;
         _reader = reader;
         _view = Add(new InsideView(reader));
+        _listBar = Add(new ScrollStrip(_view.ListScroll));
+        _preview = Add(new InsidePreview(_view));
+        _previewBar = Add(new ScrollStrip(_view.PreviewScroll));
+        (_view.ListBar, _view.PreviewBar) = (_listBar, _previewBar);
         _find = Add(new TextField("按名称查找文件或文件夹"));
+
         _find.Committed = () => _view.Find(_find.Value.Trim());
         _bytes = Add(new Button("按字节查看", ButtonStyle.Ghost, ToggleBytes));
         _shown = Add(new Button("在文件夹中显示", ButtonStyle.Ghost, () =>
@@ -333,9 +374,11 @@ internal sealed class InsidePage : Page
 
     public override string Title => "查看内部";
 
-    public override (string name, Widget widget)[] Named => [("inside_view", _view), ("find", _find), ("as_bytes", _bytes), ("show_saved", _shown), ("save", _save)];
+    public override (string name, Widget widget)[] Named => [("inside_view", _view), ("inside_preview", _preview), ("inside_list_bar", _listBar), ("inside_preview_bar", _previewBar),
+        ("find", _find), ("as_bytes", _bytes), ("show_saved", _shown), ("save", _save)];
 
-    public override IEnumerable<(string name, Rect bounds, string text)> TestParts => [("inside", _view.Bounds, _view.Describe()), ("inside_status", _barText, Status().text)];
+    public override IEnumerable<(string name, Rect bounds, string text)> TestParts =>
+        [("inside", _view.Bounds, _view.Describe()), ("inside_status", _barText, Status().text), ("inside_scroll", _view.Bounds, _view.ScrollState())];
 
     /// <summary>Back to the game's Details, which it came from, still open. While something's being saved, Back stops that instead.</summary>
     public override bool GoBack()
@@ -381,6 +424,9 @@ internal sealed class InsidePage : Page
     public override void Layout(Rect card, Rect bar)
     {
         _view.Bounds = card;
+        _preview.Bounds = _view.PreviewArea;
+        var list = _view.ListArea;
+        _listBar.Bounds = new Rect(list.Right - S(14), list.Y, S(14), list.H);
         _save.Enabled = !_reader.Saving && _view.Selected >= 0;
         _bytes.Visible = _reader.Inside is not null;
         _shown.Visible = _reader.SavedTo is not null && !_reader.Saving;
@@ -418,6 +464,7 @@ internal sealed class InsideView(InsideReader reader) : Widget, IDisposable
 {
     private const int RowHeight = 30;
     private const int TopHeight = 44;
+    private const int LineHeight = 18;
 
     private int _folder;
     private List<int>? _found;
@@ -425,11 +472,16 @@ internal sealed class InsideView(InsideReader reader) : Widget, IDisposable
     private int _selected;
     private readonly Stack<(int folder, int selected)> _above = new();
     private readonly ScrollMath _scroll = new();
-    private int _previewScroll;
+    private bool _previewHasLines;
+    private int _outside;
     private Picture? _picture;
     private (int index, int width, int height) _pictureFor = (-1, 0, 0);
-    /// <summary>Where the pointer last was over it, which says whether the wheel goes through the text or the list.</summary>
-    private int _mouseX, _mouseY;
+
+    public ScrollMath ListScroll => _scroll;
+    public ScrollMath PreviewScroll { get; } = new();
+    /// <summary>The strips along the edges of the list and the preview, shown when there's more than fits.</summary>
+    public ScrollStrip? ListBar { get; set; }
+    public ScrollStrip? PreviewBar { get; set; }
 
     public bool AsBytes { get; set; }
 
@@ -443,9 +495,9 @@ internal sealed class InsideView(InsideReader reader) : Widget, IDisposable
     /// <summary>A way up is the first thing in any folder but the top, as in a file manager.</summary>
     private bool HasUp => _found is not null || _folder != 0;
 
-    private Rect ListArea => new(Bounds.X + S(12), Bounds.Y + S(TopHeight), Bounds.W * 9 / 20 - S(12), Bounds.H - S(TopHeight) - S(12));
+    public Rect ListArea => new(Bounds.X + S(12), Bounds.Y + S(TopHeight), Bounds.W * 9 / 20 - S(12), Bounds.H - S(TopHeight) - S(12));
 
-    private Rect PreviewArea => new(ListArea.Right + S(20), Bounds.Y + S(TopHeight), Bounds.Right - ListArea.Right - S(36), Bounds.H - S(TopHeight) - S(12));
+    public Rect PreviewArea => new(ListArea.Right + S(20), Bounds.Y + S(TopHeight), Bounds.Right - ListArea.Right - S(36), Bounds.H - S(TopHeight) - S(12));
 
     public void Dispose()
     {
@@ -463,6 +515,17 @@ internal sealed class InsideView(InsideReader reader) : Widget, IDisposable
         string what = selected < 0 ? "" : inside.Nodes[selected].Name;
         string shown = reader.PreviewOf == selected && reader.PreviewAsBytes == AsBytes && reader.Preview is { } preview ? string.Join(" · ", preview.Chips) : "reading";
         return $"{where} | {what} | {shown}";
+    }
+
+    /// <summary>For the tests: how far each side is scrolled and how far it can go, and how many things the last drawing put past the card.</summary>
+    public string ScrollState() => $"{_scroll.Offset} {_scroll.Max} {PreviewScroll.Offset} {PreviewScroll.Max} {_outside}";
+
+    /// <summary>Counts something drawn past the card, which should never happen.</summary>
+    private Rect Mark(Rect r, bool sideways = false)
+    {
+        if (r.X < Bounds.X || r.Right > Bounds.Right || (!sideways && (r.Y < Bounds.Y || r.Bottom > Bounds.Bottom)))
+            _outside++;
+        return r;
     }
 
     public void Find(string text)
@@ -488,7 +551,7 @@ internal sealed class InsideView(InsideReader reader) : Widget, IDisposable
     private void Moved(int to)
     {
         _selected = to;
-        _previewScroll = 0;
+        PreviewScroll.ScrollBy(-PreviewScroll.Offset);
         if (reader.Inside is { } inside)
         {
             int count = Shown(inside).Count + (HasUp ? 1 : 0);
@@ -572,20 +635,15 @@ internal sealed class InsideView(InsideReader reader) : Widget, IDisposable
         return false;
     }
 
-    /// <summary>Over the preview, a long text goes up and down; anywhere else, the list.</summary>
+    /// <summary>Over the preview, which has its own widget, a long text goes up and down; anywhere else, the list.</summary>
     public override bool Wheel(int delta)
     {
-        if (PreviewArea.Contains(_mouseX, _mouseY))
-            _previewScroll = Math.Max(_previewScroll - delta * 3 / 120, 0);
-        else
-            _scroll.ScrollBy(-delta * S(RowHeight) * 3 / 120);
+        _scroll.ScrollBy(-delta * S(RowHeight) * 3 / 120);
         Window.Invalidate();
         return true;
     }
 
     private int RowAt(int y) => (y - ListArea.Y + _scroll.Offset) / S(RowHeight);
-
-    public override void MouseMove(int x, int y) => (_mouseX, _mouseY) = (x, y);
 
     public override void MouseDown(int x, int y)
     {
@@ -611,6 +669,7 @@ internal sealed class InsideView(InsideReader reader) : Widget, IDisposable
     public override void Paint(Gfx g)
     {
         var p = Theme.P;
+        _outside = 0;
         g.FillRound(Bounds, S(10), p.Surface);
         if (reader.Inside is not { } inside)
         {
@@ -648,42 +707,71 @@ internal sealed class InsideView(InsideReader reader) : Widget, IDisposable
             if (chosen)
                 g.FillRound(r, S(6), IsFocused ? p.Pressed : p.Hover);
             g.Icon(node.Folder ? Glyph.Folder : Glyph.Document, new Rect(r.X + S(8), r.Y, S(18), r.H), 12, node.Folder ? p.Accent : p.SubText);
-            string size = node.Folder ? GameInside.ItemsWord(node.Items) : ProgressReporter.Format(node.Size);
+            string size = node.Folder ? InsideZh.Chip(GameInside.ItemsWord(node.Items)) : ProgressReporter.Format(node.Size);
             int sizeWidth = S(84);
-            int kindWidth = node.Folder ? 0 : S(64);
+            // The kind goes first where the name would be left too little room.
+            int kindWidth = node.Folder || r.W - S(34) - sizeWidth - S(64) - S(12) < S(120) ? 0 : S(64);
             // What Find found says where it is, as it can be anywhere.
             string name = _found is not null && node.Parent > 0 ? $"{node.Name}   {inside.PathOf(node.Parent)}" : node.Name;
-            g.Text(name, new Rect(r.X + S(34), r.Y, r.W - S(34) - sizeWidth - kindWidth - S(12), r.H), chosen ? Fonts.Strong : Fonts.Body, p.Text, TextFlags.Line);
-            g.Text(size, new Rect(r.Right - sizeWidth - kindWidth - S(8), r.Y, sizeWidth, r.H), Fonts.Small, p.SubText, TextFlags.Line | TextFlags.Right);
+            g.Text(name, Mark(new Rect(r.X + S(34), r.Y, r.W - S(34) - sizeWidth - kindWidth - S(12), r.H), true), chosen ? Fonts.Strong : Fonts.Body, p.Text, TextFlags.Line);
+            g.Text(size, Mark(new Rect(r.Right - sizeWidth - kindWidth - S(8), r.Y, sizeWidth, r.H), true), Fonts.Small, p.SubText, TextFlags.Line | TextFlags.Right);
             if (kindWidth > 0)
-                g.Text(node.Kind.ToLowerInvariant(), new Rect(r.Right - kindWidth, r.Y, kindWidth - S(8), r.H), Fonts.Small, p.Faint, TextFlags.Line | TextFlags.Right);
+                g.Text(node.Kind.ToLowerInvariant(), Mark(new Rect(r.Right - kindWidth, r.Y, kindWidth - S(8), r.H), true), Fonts.Small, p.Faint, TextFlags.Line | TextFlags.Right);
         }
         g.ResetClip();
-        if (_scroll.Max > 0)
-            _scroll.Paint(g, new Rect(list.Right - S(4), list.Y + S(4), S(4), list.H - S(8)), false);
+        if (ListBar is { } bar)
+            bar.Visible = _scroll.Max > 0;
 
         g.Fill(new Rect(list.Right + S(10), list.Y, 1, list.H), p.Border);
-        PaintPreview(g, inside);
         if (IsFocused && Window.KeyboardCues)
             g.StrokeRound(Bounds, S(10), p.Accent, S(2));
     }
 
+    /// <summary>What a key does once the preview has been clicked or reached with Tab.</summary>
+    public bool PreviewKey(int key)
+    {
+        if (!PreviewScroll.Key(key, S(LineHeight)))
+            return false;
+        Window.Relayout();
+        return true;
+    }
+
+    public void PreviewWheel(int delta)
+    {
+        PreviewScroll.ScrollBy(-delta * S(LineHeight) * 3 / 120);
+        Window.Relayout();
+    }
+
     /// <summary>What's under the pointer, the way its kind is shown: a picture as big as it is or fitted, text with its lines numbered, bytes,
     /// or what a folder's made of. What's still being read says so.</summary>
-    private void PaintPreview(Gfx g, GameInside inside)
+    public void PaintPreview(Gfx g, bool ring)
+    {
+        _previewHasLines = false;
+        PaintPreviewBody(g);
+        // Only text and bytes scroll; what's scrolled shows a bar beside it.
+        if (!_previewHasLines)
+            PreviewScroll.Measure(0, 1);
+        if (PreviewBar is { } bar)
+            bar.Visible = PreviewScroll.Max > 0;
+        if (ring)
+            g.StrokeRound(PreviewArea.Inset(-S(4)), S(6), Theme.P.Accent, S(2));
+    }
+
+    private void PaintPreviewBody(Gfx g)
     {
         var p = Theme.P;
         var area = PreviewArea;
         int selected = Selected;
-        if (selected < 0)
+        if (selected < 0 || reader.Inside is null)
             return;
         reader.Want(selected, AsBytes);
         if (reader.PreviewOf != selected || reader.PreviewAsBytes != AsBytes || reader.Preview is not { } preview)
         {
             g.Text("正在读取…", area with { H = S(22) }, Fonts.Body, p.SubText, TextFlags.Line);
+
             return;
         }
-        g.Text(string.Join("  ·  ", preview.Chips.Select(InsideZh.Chip)), area with { H = S(22) }, Fonts.Small, p.SubText, TextFlags.Line);
+g.Text(string.Join("  ·  ", preview.Chips.Select(InsideZh.Chip)), Mark(area with { H = S(22) }), Fonts.Small, p.SubText, TextFlags.Line);
         var body = new Rect(area.X, area.Y + S(30), area.W, area.H - S(30));
         if (preview.Picture is { } bytes)
         {
@@ -705,7 +793,9 @@ internal sealed class InsideView(InsideReader reader) : Widget, IDisposable
         }
         if (preview.Kind == "Folder")
         {
-            int y = body.Y;
+            // Three columns in as much as there is, up to the width they were drawn for.
+            int y = body.Y, filesWidth = S(110), totalWidth = S(100);
+            int kindWidth = Math.Min(body.W, S(330)) - filesWidth - totalWidth;
             foreach (var (kind, files, total) in preview.Breakdown)
             {
                 if (y + S(22) > body.Bottom)
@@ -713,6 +803,7 @@ internal sealed class InsideView(InsideReader reader) : Widget, IDisposable
                 g.Text(InsideZh.Chip(kind), new Rect(body.X, y, S(110), S(22)), Fonts.Body, p.Text, TextFlags.Line);
                 g.Text(files == 1 ? "1 个文件" : $"{GameInside.WithCommas(files)} 个文件", new Rect(body.X + S(110), y, S(110), S(22)), Fonts.Body, p.SubText, TextFlags.Line | TextFlags.Right);
                 g.Text(ProgressReporter.Format(total), new Rect(body.X + S(230), y, S(100), S(22)), Fonts.Body, p.SubText, TextFlags.Line | TextFlags.Right);
+
                 y += S(24);
             }
             return;
@@ -735,10 +826,13 @@ internal sealed class InsideView(InsideReader reader) : Widget, IDisposable
         {
             return;
         }
-        int lineHeight = S(18);
-        _previewScroll = Math.Clamp(_previewScroll, 0, Math.Max(lines.Count - body.H / lineHeight, 0));
+        int lineHeight = S(LineHeight);
+        _previewHasLines = true;
+        PreviewScroll.Measure(lines.Count * lineHeight, body.H);
+        if (PreviewBar is { } bar)
+            bar.Bounds = new Rect(body.Right - S(14), body.Y, S(14), body.H);
         g.Clip(body);
-        for (int i = _previewScroll, y = body.Y; i < lines.Count && y < body.Bottom; i++, y += lineHeight)
+        for (int i = PreviewScroll.Offset / lineHeight, y = body.Y - PreviewScroll.Offset % lineHeight; i < lines.Count && y < body.Bottom; i++, y += lineHeight)
             g.Text(lines[i], new Rect(body.X, y, body.W, lineHeight), Fonts.Mono, p.Text, TextFlags.SingleLine | TextFlags.NoPrefix);
         g.ResetClip();
     }
@@ -755,6 +849,7 @@ internal static class InsideZh
     {
         ["Folder"] = "文件夹", ["Text"] = "文本", ["Picture"] = "图片", ["Texture"] = "纹理",
         ["Sound"] = "音频", ["Video"] = "视频", ["Archive"] = "压缩包", ["Data"] = "数据",
+        ["Program"] = "程序文件", ["Font"] = "字体", ["Model"] = "模型",
         ["Empty"] = "空", ["Unknown"] = "未知", ["As bytes"] = "按字节", ["As it is"] = "按原样",
         ["1 item"] = "1 项", ["1 file"] = "1 个文件", ["1 line"] = "1 行",
     };
@@ -783,4 +878,19 @@ internal static class InsideZh
             return "前 " + chip[10..].Replace(" as bytes", " 的字节内容");
         return chip;
     }
+}
+
+internal sealed class InsidePreview(InsideView view) : Widget
+{
+    public override bool CanFocus => true;
+
+    public override void Paint(Gfx g) => view.PaintPreview(g, IsFocused && Window.KeyboardCues);
+
+    public override bool Wheel(int delta)
+    {
+        view.PreviewWheel(delta);
+        return true;
+    }
+
+    public override bool KeyDown(int key) => view.PreviewKey(key);
 }

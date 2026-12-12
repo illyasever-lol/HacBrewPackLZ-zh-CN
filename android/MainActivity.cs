@@ -58,6 +58,15 @@ public sealed class MainActivity : Activity
     private LinearLayout _emptyButtons = null!;
     private TextView _subtitle = null!;
     private ImageButton _tickAll = null!;
+    /// <summary>The tick button is drawn as an outline, while measuring.</summary>
+    private bool _tickOutlined;
+    /// <summary>Where the tick button is in going round Tick all, Untick all and Worth it only, as Y on the Switch and T on the home screen.</summary>
+    private int _tickStep;
+    /// <summary>The short note that the list's ticks are the person's now (Session.TicksNote), over the foot of the list.</summary>
+    private View _ticksNote = null!;
+    /// <summary>The note's second line: Worth it only drawn as its button, and the words after it.</summary>
+    private LinearLayout _ticksNoteLine = null!;
+    private TextView _ticksNoteRest = null!;
     private ListView _list = null!;
     private TitleAdapter _adapter = null!;
     private ImageButton _add = null!, _options = null!, _more = null!, _details = null!;
@@ -182,11 +191,7 @@ public sealed class MainActivity : Activity
         _subtitle.SetSingleLine(true);
         names.AddView(_subtitle, Look.Wrap());
         bar.AddView(names, Look.Stretch(true));
-        _tickAll = Look.IconButton(this, Resource.Drawable.ic_tick_some, "Tick all", () =>
-        {
-            if (!_state.IsBusy)
-                _session.SelectAll(!_state.Rows.All(r => r.Selected));
-        });
+        _tickAll = Look.IconButton(this, Resource.Drawable.ic_tick_all, "Tick all", CycleTicks);
         bar.AddView(_tickAll, Look.Square(48));
         _add = Look.IconButton(this, Resource.Drawable.ic_add, "Add games", OpenAdd);
         _options = Look.IconButton(this, Resource.Drawable.ic_options, "Options", () => StartActivity(new Intent(this, typeof(OptionsActivity))));
@@ -204,6 +209,9 @@ public sealed class MainActivity : Activity
         var content = new FrameLayout(this);
         content.AddView(BuildList(), new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
         content.AddView(BuildEmpty(), new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
+        _ticksNote = BuildTicksNote();
+        content.AddView(_ticksNote, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent,
+            GravityFlags.Bottom | GravityFlags.CenterHorizontal) { LeftMargin = Look.Dp(16), RightMargin = Look.Dp(16), BottomMargin = Look.Dp(12) });
 
         _panel = BuildPanel();
         if (_wide)
@@ -440,12 +448,29 @@ public sealed class MainActivity : Activity
         _subtitle.Text = games == 0 ? "" : ticked == games ? $"{counted}, all ticked" : $"{counted}, {ticked} ticked";
         // Ticks are for the list: a job's own view has its games whatever's ticked.
         Show(_subtitle, games > 0 && s.Job is null);
-        bool all = games > 0 && ticked == games;
-        _tickAll.SetImageResource(all ? Resource.Drawable.ic_tick_all : Resource.Drawable.ic_tick_some);
-        _tickAll.ContentDescription = _tickAll.TooltipText = all ? "Untick all" : "Tick all";
-        Show(_tickAll, games > 1 && s.Job is null);
-        // Ticking waits for measuring to give way, as on every version.
-        Look.Enable(_tickAll, !busy);
+        // The tick button shows what it does next. With one game its tick does Tick all and Untick all, but not Worth it only, the way back the
+        // note promises.
+        var next = NextTickAction(s);
+        _tickAll.SetImageResource(next switch
+        {
+            TickAction.All => Resource.Drawable.ic_tick_all,
+            TickAction.None => Resource.Drawable.ic_untick_all,
+            _ => Resource.Drawable.ic_worth_it,
+        });
+        _tickAll.ContentDescription = _tickAll.TooltipText = TickLabel(next);
+        Show(_tickAll, s.Job is null && (games > 1 || games == 1 && next == TickAction.WorthIt));
+        // Ticking waits for measuring to give way, as on every version. Measuring goes on behind the list, where Worth it only is looked for, so
+        // the button stays then, drawn as an outline, and a tap says to stop measuring first.
+        bool measuring = s.Activity == SessionActivity.Measuring;
+        Look.Enable(_tickAll, !busy || measuring);
+        if (measuring != _tickOutlined)
+        {
+            _tickOutlined = measuring;
+            Look.Outline(_tickAll, measuring);
+        }
+        // Gone once ticking is handed back, or anything starts.
+        if (!s.TicksYours || busy)
+            Show(_ticksNote, false);
         foreach (var button in new View[] { _add, _options, _more })
             Look.Enable(button, !blocked);
 
@@ -472,7 +497,7 @@ public sealed class MainActivity : Activity
             _compress.Background = Look.ButtonBackground(Style.Primary, 10, alone ? 10 : 0);
         }
         // Only while a ticked game can use it, or there's more to read in full, rather than greyed out.
-        Show(_analyze, !busy && !jobShown && (s.Rows.Any(r => r.Selected && r.NeedsEstimate && !r.IsCompressed) || (listed && _session.CanMeasure)));
+        Show(_analyze, !busy && !jobShown && (s.Rows.Any(r => r.ToAnalyze && !r.IsCompressed) || (listed && _session.CanMeasure)));
         Show(_back, over && !busy && _sendNext);
         Show(_backAlone, over && !busy && !_sendNext);
         Look.Enable(_compress, canCompress || _sendNext);
@@ -685,6 +710,9 @@ public sealed class MainActivity : Activity
             items.Add(0, 4, 0, "Extract this game");
             items.Add(0, 5, 0, "Check this game for damage");
         }
+        // Only for a copy made here whose name isn't the one File names gives it.
+        if (free && _session.RenamePlan(row.Key).Count > 0)
+            items.Add(0, 7, 0, "Rename the file");
         if (free)
             items.Add(0, 6, 0, "Remove it from the list");
         menu.MenuItemClick += (_, e) =>
@@ -697,17 +725,137 @@ public sealed class MainActivity : Activity
                 case 4: _session.Extract(row.Key); break;
                 case 5: _session.Check(row.Key); break;
                 case 6: _session.Remove(row); break;
+                case 7: AskToRename(this, _session, row.Key); break;
             }
         };
         menu.Show();
         return true;
     }
 
-    /// <summary>Ticks or unticks a game, from its tick box in the list.</summary>
+    /// <summary>Rename the file, for the game with this key, or Rename ticked: the first file's old name and new, asked first.</summary>
+    internal static void AskToRename(Activity activity, Session session, string? only)
+    {
+        var plan = session.RenamePlan(only);
+        if (plan.Count == 0)
+            return;
+        var (from, to) = plan[0];
+        new AlertDialog.Builder(activity)
+            .SetTitle(Session.RenameQuestion(plan.Count))!
+            .SetMessage($"{System.IO.Path.GetFileName(from)}\n\u2192 {System.IO.Path.GetFileName(to)}")!
+            .SetNegativeButton(Session.KeepNames(plan.Count), (_, _) => { })!
+            .SetPositiveButton("Rename", (_, _) => session.Rename(only))!
+            .Show();
+    }
+
+    /// <summary>Ticks or unticks a game, from its tick box in the list, which makes the list's ticks the person's.</summary>
     internal void Toggle(TitleRow row)
     {
         if (!_state.IsBusy)
-            _session.Toggle(row);
+            NoteTicks(_session.Toggle(row));
+    }
+
+    private enum TickAction { All, None, WorthIt }
+
+    private static string TickLabel(TickAction action) => action switch { TickAction.All => "Tick all", TickAction.None => "Untick all", _ => Session.WorthItOnly };
+
+    /// <summary>What the tick button does next: round Tick all, Untick all and Worth it only from where it got to, leaving out one that would
+    /// change nothing, as Y does on the Switch. On a list whose ticks are the person's it's Worth it only, which hands ticking back, so the note
+    /// and the button agree. With compression off there's no Worth it only.</summary>
+    private TickAction NextTickAction(SessionSnapshot s)
+    {
+        if (s.TicksYours && s.WorthItChanges)
+            return TickAction.WorthIt;
+        int count = Compressing ? 3 : 2;
+        for (int i = 0; i < count; i++)
+        {
+            var action = (TickAction)((_tickStep + i) % count);
+            if (action switch { TickAction.All => !s.Rows.All(r => r.Selected), TickAction.None => s.Rows.Any(r => r.Selected), _ => s.WorthItChanges })
+                return action;
+        }
+        return (TickAction)(_tickStep % count);
+    }
+
+    /// <summary>The tick button: does what it shows, and goes on round from there. After Worth it only on a list whose ticks were the person's,
+    /// it carries on from where it was before.</summary>
+    private void CycleTicks()
+    {
+        var s = _state;
+        if (s.Rows.Length > 0 && s.Activity == SessionActivity.Measuring)
+            Toast.MakeText(this, Session.StopMeasuringFirst, ToastLength.Short)!.Show();
+        if (s.Rows.Length == 0 || s.IsBusy)
+            return;
+        var action = NextTickAction(s);
+        if (action == TickAction.WorthIt)
+        {
+            if (!s.TicksYours)
+                _tickStep = 0;
+            _session.TickWorthIt();
+            return;
+        }
+        _tickStep = ((int)action + 1) % (Compressing ? 3 : 2);
+        NoteTicks(_session.SelectAll(action == TickAction.All));
+    }
+
+    /// <summary>
+    /// The note, once after the app opens, that a tick by hand has stopped other games being ticked by themselves: a few seconds over the
+    /// foot of the list, as a toast, with Worth it only drawn as its button: its icon, then its name. On a small phone it wraps onto more
+    /// lines, so all of it shows.
+    /// </summary>
+    private View BuildTicksNote()
+    {
+        var p = Look.P;
+        int at = Session.TicksNote.IndexOf(Session.WorthItOnly, StringComparison.Ordinal);
+        var note = Look.Column(this);
+        note.SetPadding(Look.Dp(16), Look.Dp(12), Look.Dp(16), Look.Dp(12));
+        note.Background = Look.Rounded(p.Surface, 16, p.StrongBorder);
+        note.Elevation = Look.Dp(6);
+        note.Visibility = ViewStates.Gone;
+        // Read out as a toast is, in one piece.
+        note.ContentDescription = Session.TicksNote;
+        note.ImportantForAccessibility = ImportantForAccessibility.Yes;
+        note.AccessibilityLiveRegion = AccessibilityLiveRegion.Polite;
+        note.AddView(Look.Text(this, Session.TicksNote[..at].TrimEnd(), 14, p.Text), Look.Wrap());
+
+        var line = Look.Row(this);
+        var named = Look.Row(this);
+        named.SetPadding(Look.Dp(8), Look.Dp(4), Look.Dp(10), Look.Dp(4));
+        named.Background = Look.Rounded(p.Background, 14, p.StrongBorder);
+        var icon = new ImageView(this);
+        icon.SetImageResource(Resource.Drawable.ic_worth_it);
+        icon.ImageTintList = ColorStateList.ValueOf(p.Text);
+        named.AddView(icon, new LinearLayout.LayoutParams(Look.Dp(18), Look.Dp(18)) { RightMargin = Look.Dp(6) });
+        named.AddView(Look.Text(this, Session.WorthItOnly, 14, p.Text, bold: true), Look.Wrap());
+        line.AddView(named, Look.Wrap());
+        _ticksNoteRest = Look.Text(this, Session.TicksNote[(at + Session.WorthItOnly.Length)..].TrimStart(), 14, p.Text);
+        line.AddView(_ticksNoteRest, Look.Wrap(Look.Dp(6)));
+        note.AddView(line, Look.Wrap(0, Look.Dp(6)));
+        _ticksNoteLine = line;
+        return note;
+    }
+
+    /// <summary>The words after Worth it only go beside it where both fit, and under it where they don't, as in the Windows app. With the phone
+    /// on its side the list is narrow, and beside it they'd break in the middle of a word.</summary>
+    private void FitTicksNote()
+    {
+        var named = _ticksNoteLine.GetChildAt(0)!;
+        int room = ((View)_ticksNote.Parent!).Width - Look.Dp(32) - _ticksNote.PaddingLeft - _ticksNote.PaddingRight;
+        named.Measure(0, 0);
+        bool beside = named.MeasuredWidth + Look.Dp(6) + Math.Ceiling(_ticksNoteRest.Paint!.MeasureText(_ticksNoteRest.Text)) <= room;
+        _ticksNoteLine.Orientation = beside ? Android.Widget.Orientation.Horizontal : Android.Widget.Orientation.Vertical;
+        _ticksNoteRest.LayoutParameters = beside ? Look.Wrap(Look.Dp(6)) : Look.Wrap(0, Look.Dp(4));
+    }
+
+    /// <summary>Puts the note up when ticking by hand says it's due, for as long as Android shows a long toast.</summary>
+    private void NoteTicks(bool due)
+    {
+        if (!due)
+            return;
+        var note = _ticksNote;
+        FitTicksNote();
+        note.Alpha = 0;
+        Show(note, true);
+        note.Animate()!.Alpha(1).SetDuration(150);
+        note.PostDelayed(() => note.Animate()!.Alpha(0).SetDuration(150).WithEndAction(new Java.Lang.Runnable(() => Show(note, false))), 3500);
     }
 
     private void PressCompress()
@@ -753,6 +901,8 @@ public sealed class MainActivity : Activity
             items.Add(0, 3, 0, $"Extract {games}");
             items.Add(0, 4, 0, $"Check {games} for damage");
             items.Add(0, 5, 0, ticked == 1 ? "Analyze it again" : "Analyze them again");
+            if (_session.RenamePlan().Count > 0)
+                items.Add(0, 7, 0, "Rename ticked");
             items.Add(0, 6, 0, ticked == 1 ? "Remove it from the list" : "Remove them from the list");
         }
         menu.MenuItemClick += (_, e) =>
@@ -764,6 +914,7 @@ public sealed class MainActivity : Activity
                 case 4: _session.Check(); break;
                 case 5: _session.AnalyzeAgain(); break;
                 case 6: _session.RemoveTicked(); break;
+                case 7: AskToRename(this, _session, null); break;
             }
         };
         menu.Show();

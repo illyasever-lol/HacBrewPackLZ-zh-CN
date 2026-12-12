@@ -15,10 +15,10 @@ namespace app {
 // The same topics as docs/help.md, which says more, and which each one's code leads to.
 const HelpTopic HelpTopics[] = {
     {"游戏无法启动",
-     "压缩游戏需要签名补丁，且系统版本不低于 12.0.0；否则主机会提示游戏已损坏或要求系统更新。\n\n官方更新补丁直接装到压缩游戏上会使其无法启动：补丁只适配原始游戏。该游戏会列在「已安装游戏」中，压缩它即可把补丁整合进去。\n\n1.4.3 及更早版本由「本体＋补丁」生成的成品，可能仍要求更新而不启动；1.5.0 test 2 及更早版本处理过、由 DBI / sphaira 在旧系统上可启动的游戏也可能如此。概览页会提示，用「修复」即可。\n\n若都不是，请连同游戏与错误码报告问题。",
+     "压缩游戏需要签名补丁，且系统版本不低于 12.0.0；否则主机会提示游戏已损坏或要求系统更新。\n\n官方更新补丁直接装到压缩游戏上会使其无法启动：补丁只适配原始游戏。该游戏会列在「已安装游戏」中，压缩它即可把补丁整合进去。\n\n1.4.3及更早版本由「本体＋补丁」生成的成品，可能仍要求更新而不启动；1.5.0 test 2及更早版本处理过、由 DBI / sphaira 在旧系统上可启动的游戏也可能如此。概览页会提示，用「修复」即可。\n\n若都不是，请连同游戏与错误码报告问题。",
     "a-game-wont-start"},
     {"为压缩游戏添加更新补丁",
-     "更新补丁必须整合进压缩或重新打包的游戏文件中，直接单独安装会导致游戏无法启动。\n\n在电脑或手机上：把补丁与压缩版游戏放在一起，点「压缩」后安装新成品即可。\n\n在 Switch 上：正常装完补丁后，游戏会出现在「已安装游戏」，按 X 即可整合；也可把补丁放进 SD 卡或由电脑共享，在「游戏文件」中按 X 整合。\n\n一般无需原始游戏文件，\n1.5 版之前压缩的或开发者压缩的游戏除外，程序会提示。\n\n存档不会丢失。要阻止主机自动更新，请在\n「系统设置 → 系统」中关闭「软件自动更新」。",
+     "更新补丁必须整合进压缩或重新打包的游戏文件中，直接单独安装会导致游戏无法启动。\n\n在电脑或手机上：把补丁与压缩版游戏放在一起，点「压缩」后安装新成品即可。\n\n在 Switch 上：正常装完补丁后，游戏会出现在「已安装游戏」，按 X 即可整合；也可把补丁放进 SD 卡或由电脑共享，在「游戏文件」中按 X 整合。\n\n一般无需原始游戏文件，\n1.5版之前压缩的或开发者压缩的游戏除外，程序会提示。\n\n存档不会丢失。要阻止主机自动更新，请在\n「系统设置 → 系统」中关闭「软件自动更新」。",
     "updating-a-game"},
     {"缺少密钥",
      "「密钥集中不存在」表示密钥比游戏更旧。请升级系统版本，重新运行 Lockpick_RCM，并使用新导出的 prod.keys（sdmc:/switch/prod.keys）。\n缺少密钥的游戏会在每次启动时重试。",
@@ -27,14 +27,26 @@ const HelpTopic HelpTopics[] = {
      "「需要标题密钥」或「个性化票据」表示没有游戏票据。请使用含票据的游戏副本；在本机购买的游戏，其票据位于购买时的系统（sysMMC 或 emuMMC）上，请在该系统中打开本程序。",
     "missing-tickets"},
     {"为什么有些游戏几乎压不动",
-     "许多新游戏本身已打包得很紧，或把大部分数据放在压缩覆盖不到的位置。「分析」会在处理前算出每个游戏能节省的空间；实测低于设置中「最小节省比例」的游戏会归入「已完成」并说明原因。",
+     "许多新游戏本身已打包得很紧，或把大部分数据放在压缩覆盖不到的位置。\n"
+     "「分析」会在处理前算出每个游戏能节省的空间；\n"
+     "实测低于设置中「最小节省比例」的游戏会归入「已完成」并说明原因。",
     "games-that-barely-shrink"},
     {"把游戏发送到 Switch",
      "在电脑上运行「发送到 Switch」，或在 Android 应用中使用，与 Switch 处于同一 Wi-Fi。游戏会出现在「游戏文件」中：勾选后按 X。也可用 USB 数据线：Windows 需 Zadig 安装 WinUSB 驱动，Linux / Mac 需 libusb，详见电脑端帮助。",
     "sending-games-to-the-switch"},
     {"文件都放在哪里",
-     "本程序保存的 NSP 放在 sdmc:/hacBrewPackLZ，除非在设置中另选位置；「查看内部」保存的内容放在其中的「游戏文件」文件夹。日志为 sdmc:/switch/hacBrewPackLZ/log.txt（若主机不允许该文件名则为 log-other.txt），报告放在旁边。「游戏文件」不搜索系统文件夹和 switch 深处各应用自己的目录；+ 菜单中的「搜索位置」可指定并逐层查看某个文件夹。",
-    "where-things-are"},
+     "本程序保存的 NSP 放在 sdmc:/hacBrewPackLZ，除非在设置中另选位置；\n"
+     "「查看内部」保存的内容放在其中的「游戏文件」文件夹。\n"
+     "日志为 sdmc:/switch/hacBrewPackLZ/log.txt（若主机不允许该文件名则为 log-other.txt），报告放在旁边。\n"
+     "「游戏文件」不搜索系统文件夹和 switch 深处各应用自己的目录；\n"
+     "+ 菜单中的「搜索位置」可指定并逐层查看某个文件夹。",
+    "where-things-are"},    {"保护 SD 卡安全",
+     "「帮助」中的「检查SD卡」可查出假卡——声称容量比实际大，以及读写失败的扇区。它会向空闲空间写入测试文件、回读后删除。"
+     "在假卡上这样填满可能让卡无法读取，因此请先备份到电脑。\n\n"
+     "使用 emuMMC 时，主机自带内存和游戏都在SD卡上，请定期用 Hekate 备份。\n\n"
+     "程序运行期间会始终保持2%的卡空间空闲；若某任务会使剩余空间低于该比例，会先提示。",
+     "keeping-the-sd-card-safe"},
+
 };
 const size_t HelpTopicCount = sizeof(HelpTopics) / sizeof(HelpTopics[0]);
 
@@ -54,6 +66,9 @@ static const char* plainForFileSystemCode(const std::string& failure) {
             continue;
         if (code == 1)
             return "所需的某个文件已不存在。";
+        if (code == 2)
+            return "已有同名文件，请重试。";
+
         if (code == 7)
             return "所需的某个文件被占用，请重试。";
         if (code >= 30 && code <= 45)
@@ -82,6 +97,10 @@ std::string plainReason(const std::string& failure) {
     // The card's own trouble first, as some of it says "damaged" too.
     if (has("file system it was writing to is damaged"))
         return "SD 卡文件系统已损坏，请在电脑上检查。";
+    // What was just written came back damaged, whatever the system's words for it (DamagedData).
+    if (has("What was just written came back damaged"))
+        return "SD 卡可能即将损坏，请在电脑上检查。";
+
     if (has("(2001-0123)"))
         return "SD 卡无响应，请重新打开程序。";
     if (has("(2001-0106)") || has("(2001-0105)"))
@@ -100,22 +119,36 @@ std::string plainReason(const std::string& failure) {
         return "你的密钥对这个游戏来说太旧了。";
     if (has("needs a title key") || has("personalized ticket"))
         return "该游戏缺少票据。";
-    // A hash check that fails where an update is laid over its game can be either, as the failure says, so this says so too.
+    // Where an update laid over its game fails its hash check, which of the two it was (NcaFile::whyMismatch). Where that can't be told, it
+    // says it could be either, as every such failure before 1.5.3 did.
+    if (has("so the game is damaged"))
+        return "游戏文件已损坏：请重新转储或下载。";
+    // An update whose table leaves part of its section out stops there, before any hash check: the update is damaged too.
+    if (has("so the update is damaged") || has("isn't covered by the update's table"))
+        return "更新补丁已损坏：请重新下载。";
+    if (has("made for a different copy of the game"))
+        return has("not the original") ? "更新补丁对应的是另一版本游戏：请使用原始本体。" : "更新补丁对应的是另一版本游戏：请获取与本游戏匹配的补丁。";
+
     if (has("doesn't belong to this base game"))
         return "文件已损坏，或更新补丁与本体版本不匹配：请两者都检查。";
+
     // An update over a game compressed or repacked with an earlier update in it and no map, which that update's file or the original game makes
     // up for (checkUpdateFits). A saved error from before can still say it "doesn't fit it by itself".
     if (has("in it already, so it doesn't have all of the original game") || has("doesn't fit it by itself"))
-        return "This update needs the earlier update, or the original game.";
+        return "此更新补丁需要先安装前一个更新，或需要原始本体。";
     // A game compressed or repacked that doesn't have all of the original game an update needs. Saved errors from before can still say "the
     // compressed copy doesn't have", or that the update "doesn't fit the compressed copy".
-    if (has("compressed game doesn't have") || has("repacked game doesn't have") || has("game that's installed doesn't have") ||
+    if (has("compressed game doesn't have") || has("repacked game doesn't have") || has("cut-down game doesn't have") || has("game that's installed doesn't have") ||
         has("compressed copy doesn't have") || has("doesn't fit the compressed copy"))
         return "这个更新补丁需要原始本体游戏。";
+
     if (has("can't be added to the game that's installed") || has("doesn't fit the game that's installed"))
-        return "The game is damaged, or this update is for another version.";
+        return "游戏文件已损坏，或更新补丁对应的是另一版本。";
     if (has("enough room") || has("not enough space"))
         return "可用空间不足。";
+    if (has("Couldn't tell how much room is left"))
+        return "主机未告知剩余空间，请重试。";
+
     if (has("enough memory") || has("enough free memory"))
         return "内存不足。";
     if (has("can't be found any more"))
@@ -129,26 +162,35 @@ std::string plainReason(const std::string& failure) {
     if (has("damaged") || has("hash check failed") || has("doesn't match") || has("lies outside") || has("cut short") || has("BKTR") ||
         has("ended earlier than expected"))
         return "已损坏：请重新转储或下载。";
-    return "Something went wrong. Its details say what.";
+    return NoPlainReason;
+
 }
+
+const char* const NoPlainReason = "发生错误，详情中有说明。";
 
 std::string withNextStep(const std::string& failure) {
     auto has = [&](const char* text) { return failure.find(text) != std::string::npos; };
     const char* next = nullptr;
     if (has("isn't a readable NCA3") || has("header_key"))
-        next = "Your keys file may not be this console's, or may be damaged: dump it again with Lockpick_RCM.";
+        next = "密钥文件可能不属于这台主机或已损坏：请用 Lockpick_RCM 重新导出。";
     else if (has("not in your keys"))
-        next = "Update the console's system version, then dump your keys again with Lockpick_RCM.";
+        next = "请升级主机系统版本，然后用 Lockpick_RCM 重新导出密钥。";
     else if (has("needs a title key") || has("personalized ticket"))
-        next = "Use a copy of the game that has its ticket, or open this app on the system the game was bought on.";
+        next = "请使用含票据的游戏副本，或在购买该游戏的系统上打开本程序。";
+    else if (has("so the game is damaged"))
+        next = "请重新转储或下载游戏。";
+    else if (has("so the update is damaged") || has("isn't covered by the update's table"))
+        next = "请重新下载更新补丁。";
+    else if (has("made for a different copy of the game"))
+        next = has("not the original") ? "请同时提供原始游戏或前一个更新的文件。" : "请获取与此游戏匹配的更新补丁。";
     // "a part", as a game compressed or repacked says when it doesn't have one an update reads, in this wording or the one before 1.5. An update
     // that can't be made part of an installed game says "parts", with what to do already.
     else if (has("doesn't belong to this base game") || has("a part of the original game that the"))
-        next = "If the game was compressed or repacked with an earlier update in it before version 1.5, or its developer compressed it, the original game is needed for this update.";
+        next = "如果游戏在包含较早更新时被压缩或重打包，或由开发者压缩，则此更新需要原始游戏。";
     else if (has("BKTR") || has("damaged") || has("doesn't match") || has("lies outside the file") || has("cut short"))
         next = "请重新转储或下载，并确认更新补丁与该游戏版本匹配。";
     else if (has("Something unexpected went wrong"))
-        next = "Please report it, from + and then Help.";
+        next = "请通过 + 菜单中的「帮助」报告问题。";
     if (!next || has(next))
         return failure;
     std::string text = failure;
@@ -566,6 +608,21 @@ std::string App::reportText() {
         for (auto& line : _recentLog)
             text += line;
     }
+    // The end of the time before's log, as what went wrong is often in it: opening the app again to report it starts a new one.
+    try {
+        std::string before = readTextFile(_platform.dataFolder() + "/log before.txt");
+        constexpr int Lines = 150;
+        size_t from = before.size();
+        for (int lines = 0; from > 0 && lines <= Lines; from--) {
+            if (before[from - 1] == '\n')
+                lines++;
+        }
+        if (from > 0)
+            from++;
+        text += "\n== The end of the log of the time before\n" + before.substr(std::min(from, before.size()));
+    } catch (const ToolError&) {
+        text += "\n== The end of the log of the time before\n(not there)\n";
+    }
     return withoutKeys(text, secrets);
 }
 
@@ -730,7 +787,8 @@ void App::judgeUpdateOver(InstalledGame& game) {
 /// before version 1.5 doesn't say where that update kept the original's parts, which a newer one reads, so that update's own file has to say,
 /// and a copy of a game its makers compressed doesn't hold the original as it was stored, which takes the original.
 void App::checkUpdateFits(const TitleJob& job, bool installedOverIt) {
-    if (!job.update || updateFits(job))
+    std::string mismatch;
+    if (!job.update || updateFits(job, &mismatch))
         return;
     bool copy = false, mapped = false, compressedCopy = false;
     for (auto& content : job.contents) {
@@ -757,7 +815,12 @@ void App::checkUpdateFits(const TitleJob& job, bool installedOverIt) {
         throw ToolError(installedOverIt ? format("此更新补丁需要原始本体中的部分内容，而%s游戏没有，因此无法启动。请移除该补丁，并把它的文件连同原始游戏一起放到「游戏文件」", kind)
                                         : format("已安装的%s游戏缺少此更新补丁所需的原始本体内容。请把原始游戏一并放到「游戏文件」", kind));
     }
-    throw ToolError("无法把此更新补丁加入已安装游戏：游戏已损坏，或补丁对应的是其他版本");
+    // What the check found, without the file and offset it was found at, where it says the update is for another copy (whyMismatch).
+    size_t found = mismatch.find("无法把此更新补丁加入已安装游戏：游戏已损坏，或补丁对应的是其他版本");
+    if (found != std::string::npos && mismatch.find("made for a different copy of the game") != std::string::npos)
+        throw ToolError("This update can't be added to the game that's installed. " + mismatch.substr(found));
+    throw ToolError("This update can't be added to the game that's installed: the game is damaged, or the update is for a different copy of it");
+
 }
 
 }  // namespace hbp

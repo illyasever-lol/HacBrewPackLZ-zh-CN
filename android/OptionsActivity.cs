@@ -39,6 +39,9 @@ public sealed class OptionsActivity : Activity
     private OptionSpec? _choosing;
     private TextView? _updateOutcome;
 
+    /// <summary>What's said under each part of a file name, which says what a name is like as they're ticked.</summary>
+    private readonly Dictionary<OptionSpec, TextView> _nameHelp = [];
+
     protected override void OnCreate(Bundle? savedInstanceState)
     {
         base.OnCreate(savedInstanceState);
@@ -168,6 +171,7 @@ public sealed class OptionsActivity : Activity
         var p = Look.P;
         _rows.RemoveAllViews();
         _updateOutcome = null;
+        _nameHelp.Clear();
         bool Shown(OptionSpec o) => !Left.Contains(o.Flag) && OptionCatalog.Shown(o, _session.Settings.Get);
 
         if (_welcome)
@@ -327,7 +331,10 @@ public sealed class OptionsActivity : Activity
         var top = Look.Row(this);
         var words = Look.Column(this);
         words.AddView(Look.Text(this, option.Label, 15, p.Text, bold: true), Look.Wrap());
-        words.AddView(Look.Text(this, option.Help, 13, p.SubText), Look.Wrap(0, Look.Dp(2)));
+        var help = Look.Text(this, _session.Settings.HelpOf(option), 13, p.SubText);
+        words.AddView(help, Look.Wrap(0, Look.Dp(2)));
+        if (OptionCatalog.Names.Options.Contains(option))
+            _nameHelp[option] = help;
         top.AddView(words, Look.Stretch(true));
         row.AddView(top, Look.Fill());
         var problem = Look.Text(this, "", 13, p.Bad);
@@ -483,6 +490,9 @@ public sealed class OptionsActivity : Activity
         _session.OptionChanged(option.Flag);
         if (OptionCatalog.DecidesShown(option))
             _rows.Post(Build);
+        // What a name is like, under each part of it, as they're ticked now.
+        foreach (var (shown, help) in _nameHelp)
+            help.Text = settings.HelpOf(shown);
         return null;
     }
 

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <map>
+#include <optional>
 
 #include "nacp.h"
 #include "nca.h"
@@ -146,6 +147,8 @@ struct TitleJob {
     std::vector<ContentPair> contents;
     i64 inputBytes = 0;
     std::string titleName;
+    /// The version the game shows, such as 1.0.2, from the same control data as its name. Empty if it shows none.
+    std::string displayVersion;
 
     bool isBaseGame() const { return main->meta.type == Cnmt::MetaApplication; }
     void releaseMemory() const;
@@ -158,6 +161,41 @@ struct TitleJob {
 struct InputIssue {
     std::string path;
     std::string message;
+};
+
+struct ConvertOptions;
+
+/// What a copy this tool made says about itself, kept as a small file in its control data beside its name and icons, where nothing else
+/// looks: which version made it, so a later one knows which copies it can make smaller still, and what the game came to before, so what
+/// compressing it freed can be shown for as long as it's there. As CopyMark on the PC, byte for byte.
+struct CopyMark {
+    static constexpr const char* FileName = "hacbrewpacklz_copy.txt";
+    /// The first version that stores what a game holds more than once only once, wherever it is.
+    static constexpr const char* StoresRepeatsOnce = "1.5.0";
+    std::string madeBy;
+    i64 originalBytes = 0;
+    /// The game it was made for, with the level and block size it was made at. No game (0) when the mark doesn't say.
+    u64 titleId = 0;
+    int level = 0;
+    int blockSize = 0;
+
+    bool isCurrent() const;
+    /// Whether making this copy again at these settings would save nothing: this version's way of storing, this game, this level or
+    /// higher, this block size.
+    bool savesNothingAt(const ConvertOptions& options) const;
+    Bytes toBytes() const;
+    /// False for anything that isn't a mark this made.
+    static bool parse(const Bytes& data, CopyMark& out);
+    /// parse, but false too for a mark of another game.
+    static bool parseFor(const Bytes& data, u64 titleId, CopyMark& out);
+    /// The mark in a game's control data. False if it has none.
+    static bool in(const TitleJob& job, CopyMark& out);
+    /// What a copy made from this job says: this version, and what the game came to before this tool made anything of it.
+    static CopyMark forJob(const TitleJob& job, const ConvertOptions& options);
+    /// What the game takes installed as it is, from its content meta, whatever it's packed in, with the update made part of it.
+    static i64 installedBytes(const TitleJob& job);
+    /// Versions by their numbers, 1.10 after 1.9, and a test version as the one it leads to.
+    static int compareVersions(const std::string& a, const std::string& b);
 };
 
 /// What a game file says about a title in it, which only takes a few small reads.
@@ -175,8 +213,11 @@ struct TitleSummary {
     Bytes icon;
     /// Its game data is compressed the way this tool compresses it, which its headers say, whatever the file is called.
     bool madeHere = false;
-    /// What the game came to before, as a copy this tool made says. Zero if it doesn't say, as a copy from before 1.5 doesn't.
-    i64 originalBytes = 0;
+    /// Some of its game data is compressed, by anyone, which its headers say.
+    bool compressed = false;
+    /// What a copy this tool made says about itself: what the game came to before, which version made it, and for which game, level and
+    /// block size. Empty if it says nothing, as a copy from before 1.5 doesn't, nor one whose mark names another game.
+    CopyMark mark;
     /// The largest of its game data packed as one solid stream, as an NSZ's solid compression packs it, which an update can only read out
     /// of order by keeping it aside. Zero if none is.
     i64 solidBytes = 0;
@@ -236,7 +277,8 @@ private:
     i64 inputBytesOf(const ItemPtr& main, const ItemPtr& update) const;
     NcaPtr openContent(const TitleItem& item, const ContentMetaRecord& record);
     ItemPtr itemFromContents(const ArchivePtr& archive, const Archive::Entry& metaEntry);
-    std::string readTitleName(const std::vector<ContentPair>& contents);
+    /// The title's name, and with shownVersion, the version it shows, from its control data.
+    std::string readTitleName(const std::vector<ContentPair>& contents, std::string* shownVersion = nullptr);
 
     const Keyset& _keyset;
     TicketStore _tickets;
@@ -246,6 +288,12 @@ private:
 
 /// 12.0.0, the first system version that reads compressed game data, as a game's record writes a version.
 constexpr u32 CompressionMinSystemVersion = 12u << 26;
+
+/// Which parts a game's file name has after the game's name. All of them to begin with, the version as its number. Readable puts the version
+/// the game shows in place of the number, while version is on.
+struct NameParts {
+    bool titleId = true, version = true, dlcCount = true, lz4 = true, readable = false;
+};
 
 struct ConvertOptions {
     bool compress = true;
@@ -263,16 +311,14 @@ struct ConvertOptions {
     int minSavingPercent = 0;
     /// A game's new file holds its DLC too, after it in title ID order. Off, each DLC gets a file of its own.
     bool dlcInGameFile = true;
+    /// Which parts a game's new file name has.
+    NameParts name;
     /// Game data that's already stored compressed goes across as it is, rather than being compressed all over again.
     bool keepCompressed = false;
     /// Read back what's written and compare it. What it comes to is the same either way.
     bool checkResult = true;
     /// It's known not to be on a hard drive, so a slow read isn't one that's had to go looking.
     bool noSeekTime = false;
-    /// A copy an older version made is looked at like any other game, as made again it can come out smaller: what's installed on the
-    /// console, where the space is what counts. So is one its developer compressed, which made again here can come out smaller too, though
-    /// its updates then need its original.
-    bool improveOlderCopies = false;
     /// Measuring, every this many of the blocks stored where they are is compressed, and what those come to goes for the rest. Every one of
     /// them, 1, makes the figure exact, which is for games under MeasureExactlyBelow, where it takes little longer and the margin would be
     /// the most of what they save.
@@ -344,6 +390,8 @@ private:
     void makeRoomFor(i64 end);
     bool _setsAside = false;
     i64 _setAside = 0;
+    /// How far the room for it has been looked at.
+    i64 _roomFor = 0;
     i64 _unflushed = 0;
     bool _replace = false;
     bool _finished = false;
@@ -356,6 +404,8 @@ struct ExtractedGame {
     std::string name;
     u64 titleId = 0;
     u32 version = 0;
+    /// The version the game shows, such as 1.0.2, from its control.nacp. Empty if it shows none.
+    std::string displayVersion;
     i64 inputBytes = 0;
     bool hasRomFs = false;
     bool hasLogo = false;
@@ -381,39 +431,18 @@ struct ExtractedGame {
     static Bytes readIcon(const std::string& folder);
 };
 
+/// Files that take the place of files of that name at the top of a folder. One given as nothing is left out.
+using FolderReplacements = std::map<std::string, std::optional<Bytes>>;
+
 /// A folder as a RomFS image, or the files directly in it as a PFS0, without copying anything. Replacements take the place of files of
 /// that name at the top of the folder.
-SourcePtr buildRomFsImage(const std::string& folder, const std::map<std::string, Bytes>& replacements = {});
+SourcePtr buildRomFsImage(const std::string& folder, const FolderReplacements& replacements = {});
 /// The same, of files in memory, with '/' between folders. Folders with nothing in them can be given too.
 SourcePtr buildRomFsImageOf(const std::map<std::string, Bytes>& files, const std::vector<std::string>& folders = {});
 SourcePtr buildPfs0FromFolder(const std::string& folder, const std::map<std::string, Bytes>& replacements = {});
 
 /// The version written into what's made, which the PC writes too, as its own version. tools/set_version.py sets it with the rest.
-constexpr const char* EngineVersion = "1.5.1";
-
-/// What a copy this tool made says about itself, kept as a small file in its control data beside its name and icons, where nothing else
-/// looks: which version made it, so a later one knows which copies it can make smaller still, and what the game came to before, so what
-/// compressing it freed can be shown for as long as it's there. As CopyMark on the PC, byte for byte.
-struct CopyMark {
-    static constexpr const char* FileName = "hacbrewpacklz_copy.txt";
-    /// The first version that stores what a game holds more than once only once, wherever it is.
-    static constexpr const char* StoresRepeatsOnce = "1.5.0";
-    std::string madeBy;
-    i64 originalBytes = 0;
-
-    bool isCurrent() const;
-    Bytes toBytes() const;
-    /// False for anything that isn't a mark this made.
-    static bool parse(const Bytes& data, CopyMark& out);
-    /// The mark in a game's control data. False if it has none.
-    static bool in(const TitleJob& job, CopyMark& out);
-    /// What a copy made from this job says: this version, and what the game came to before this tool made anything of it.
-    static CopyMark forJob(const TitleJob& job, const ConvertOptions& options);
-    /// What the game takes installed as it is, from its content meta, whatever it's packed in, with the update made part of it.
-    static i64 installedBytes(const TitleJob& job);
-    /// Versions by their numbers, 1.10 after 1.9, and a test version as the one it leads to.
-    static int compareVersions(const std::string& a, const std::string& b);
-};
+constexpr const char* EngineVersion = "1.5.7";
 
 /// Rebuilds a title as a new Application or DLC with no ticket needed. Program and Data RomFS sections are stored compressed, an
 /// update is applied onto its base, and everything else is decrypted and re-encrypted byte for byte.
@@ -439,7 +468,7 @@ private:
     NcaInfo writeContent(TitleOutput& output, const ContentPair& content, bool& compressed);
     NcaSection buildSection(const ContentPair& content, const SectionSource& source, bool& sign);
     void compressInto(NcaBuilder& builder, int index, const SourcePtr& image, const char* label, const std::vector<KeptRange>* kept = nullptr);
-    NcaInfo writeFolderNca(TitleOutput& output, const char* label, NcaContentType type, const std::string& folder, u64 titleId, const std::map<std::string, Bytes>& replacements);
+    NcaInfo writeFolderNca(TitleOutput& output, const char* label, NcaContentType type, const std::string& folder, u64 titleId, const FolderReplacements& replacements);
     NcaSection passThrough(const SectionSource& source);
 
     /// The control data with what this tool keeps there added: the map of what's kept of the original, and what the copy says about itself.
@@ -457,8 +486,19 @@ private:
     i64 _foundBytes = 0;
 };
 
-/// The output name a rebuilt title gets: Title [TitleID][vVersion][LZ4].nsp
-std::string outputFileName(const TitleJob& job, const TitleSet& set, const ConvertOptions& options);
+/// What a game's new file is called: its name, then each part that's ticked, in brackets, as on the PC (FileNames.ForGame):
+/// Title [TitleID][vVersion][3DLC][LZ4].nsp. With readable, shownVersion goes in place of the number, when it has anything left once cleaned.
+std::string fileNameForGame(const std::string& gameName, u64 titleId, u32 version, int dlcCount, bool compressed, const NameParts& parts,
+                            const std::string& shownVersion = std::string());
+
+/// The version a game shows, as it goes in a name, the same as on the PC (FileNames.ReadableVersion): plain letters, digits and marks only,
+/// without what a file name can't hold or brackets, without spaces or dots at its ends, and without a "v" of its own before a digit. Empty
+/// when nothing's left, and the number goes in then.
+std::string readableVersion(const std::string& shown);
+
+/// The output name a rebuilt title gets, holding dlcCount DLC after it. A game with a name is named by fileNameForGame. DLC without their
+/// game, and a game with no name, are named after their file.
+std::string outputFileName(const TitleJob& job, const TitleSet& set, const ConvertOptions& options, int dlcCount);
 
 /// The JPEG a title's icon is stored as. Empty if it has none. Only something to look at, so it needn't take the time to be checked.
 Bytes readTitleIcon(const TitleJob& job, bool verify = true);
@@ -474,16 +514,27 @@ ExtractResult extractTitle(const TitleJob& job, const TitleSet& set, const std::
 /// The folder that would go in.
 std::string extractedFolderOf(const TitleJob& job, const TitleSet& set, const std::string& parent);
 
-/// All its game data is already stored compressed, or there's none compressing would touch, with no update to make part of it, so going
-/// through it again wouldn't come to anything.
+/// Whether every part of it compressing would compress is compressed already, whoever did it, with no update to make part of it. A title
+/// with nothing compressing would touch, such as a game that keeps all its data in its program, counts too.
+bool allCompressedAsItIs(const TitleJob& job, const ConvertOptions& options);
+/// Whether making it again would gain nothing, known without reading it: all of it is compressed already, and its mark says this tool made it
+/// for this game the way it would make it now (CopyMark::savesNothingAt). Anything else compressed is analyzed, as made again it can come out
+/// smaller. As Analyzer.IsAlreadyCompressed on the PC.
 bool isAlreadyCompressed(const TitleJob& job, const ConvertOptions& options);
+/// Nothing of it is compressed and there's nothing to compress, so it's as small as it gets, which is known without reading it.
+bool nothingToCompress(const TitleJob& job, const ConvertOptions& options);
+/// Whether compressing leaves a title as it is, known without reading it, as Analyzer.StaysAsItIs on the PC. A game does when making it again
+/// gains nothing, or it has nothing to compress. A DLC has no mark: it does when it has nothing to compress, or all of it is compressed and it
+/// goes with its game's copy that stays as it is (gameKept), or one file holds it together with its game's other DLC (held).
+bool staysAsItIs(const TitleJob& job, const ConvertOptions& options, bool gameKept, bool held);
 
 
 /// Whether an update reads true over what it's given as its base game, by reading some of the game data it makes, spread across it, with the
 /// hash checks on. A compressed copy with an earlier update in it doesn't hold all of the original that a newer one reads, nor does a copy of a
 /// game its makers compressed, and that shows up here, before any time goes on compressing it. Anything that slips through is still caught by
-/// the same checks when it's compressed.
-bool updateFits(const TitleJob& job);
+/// the same checks when it's compressed. A game or an update that's damaged is thrown as it is; anything else that doesn't fit leaves what the
+/// check found in mismatch.
+bool updateFits(const TitleJob& job, std::string* mismatch = nullptr);
 
 /// Reads all of a title through its hash trees, and throws if any of it isn't what it should be.
 void checkTitle(const TitleJob& job, const std::string& tempDir);
@@ -498,10 +549,10 @@ struct SizeEstimate {
     bool alreadyCompressed = false;
     /// For a copy this tool made, what compressing it freed: what the game came to before, which the copy says, less what it is now.
     i64 freedBytes = 0;
-    /// Its makers compressed it, rather than this tool.
+    /// Its developer or another tool compressed it, rather than this tool: made again, its updates would then need the original game.
     bool byMakers = false;
-    /// A copy an older version made, which made again can come out smaller, and is looked at like any other game.
-    bool olderCopy = false;
+    /// Its game data was compressed before, by anyone: this tool, its developer or another tool.
+    bool wasCompressed = false;
     /// For a game file packed with Zstandard, as an NSZ is: the file itself, and what it takes installed as it is, which every other installer
     /// unpacks it to. Installed, it's compared with the second; made into an NSP, with the first. Zero for anything else.
     i64 packedBytes = 0, installedBytes = 0;

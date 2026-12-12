@@ -216,6 +216,9 @@ public:
 class NcaWriter {
 public:
     static constexpr int HeaderRegionSize = 0xC00;
+    /// Where the first section starts, as in Nintendo's NCAs, with zeros between it and the header. A block NSZ keeps an NCA's first 0x4000
+    /// bytes as they were, and Eden reads all of them as the header.
+    static constexpr int FirstSectionStart = 0x4000;
 
     NcaWriter(const u8* headerKey, const u8* keyAreaEncryptionKey, const u8* sectionKey, int keyGeneration);
 
@@ -234,6 +237,7 @@ private:
         i64 end = 0;
         Bytes fsHeader;
     };
+    /// The encrypted header, and the zeros after it up to the first section.
     Bytes header(NcaContentType contentType, u64 titleId, const std::vector<Place>& places, i64 total, bool sign, int contentIndex, u32 sdkOverride) const;
 
     Bytes _headerKey;

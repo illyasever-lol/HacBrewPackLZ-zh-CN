@@ -91,7 +91,7 @@ internal sealed partial class Tui
             int bar = Math.Min(16, inner / 6);
             int at = width - Margin - bar;
             if (said.Used + percent.Length + 4 < at)
-                said.To(at - percent.Length - 1).Add(percent, Sgr.GoodStrong).To(at).AddBar(bar, saved, Sgr.Saving(saved));
+                said.To(at - percent.Length - 1).Add(percent, Sgr.GoodStrong).To(at).AddBar(bar, saved, Sgr.Accent);
         }
         rows.Add(said.ToString());
         rows.Add("");
@@ -175,7 +175,8 @@ internal sealed partial class Tui
         return rows;
     }
 
-    /// <summary>What can be done to this game from its Details: what L, E, V and C do on the list to the game the pointer's on.</summary>
+    /// <summary>What can be done to this game from its Details: what L, E, V and C do on the list to the game the pointer's on, and R, Rename the
+    /// file in the list's menu.</summary>
     private (string key, string label)[] DetailsHints(TitleRow row, bool scrolls)
     {
         var hints = new List<(string key, string label)>();
@@ -185,6 +186,9 @@ internal sealed partial class Tui
             hints.AddRange([("E", "Extract"), ("V", "Check for damage")]);
         if (!row.IsDone(BatchMode.Convert) && !(Compressing && row.IsCompressed))
             hints.Add(("C", $"{CompressLabel()} this game"));
+        // Only for a copy made here whose name isn't the one File names gives it.
+        if (_session.RenamePlan(row.Key).Count > 0)
+            hints.Add(("R", "Rename the file"));
         if (scrolls)
             hints.Add(("Up/Down", "更多"));
         hints.Add(("Esc", "返回"));
@@ -218,6 +222,12 @@ internal sealed partial class Tui
                 string only = row.Key;
                 LeaveDetails();
                 DoToOne(key.Key, only);
+                break;
+            case ConsoleKey.R when row is not null && !Blocked(snapshot) && _session.RenamePlan(row.Key).Count > 0:
+                // As from the list's menu: asked there first.
+                string renaming = row.Key;
+                LeaveDetails();
+                AskToRename(renaming);
                 break;
             case ConsoleKey.Escape or ConsoleKey.Backspace or ConsoleKey.Enter or ConsoleKey.I:
                 LeaveDetails();

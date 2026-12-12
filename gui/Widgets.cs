@@ -392,7 +392,8 @@ internal sealed class LogView : Widget
 
     public override void Attached()
     {
-        _edit = Win32.CreateWindowExW(0, "EDIT", "", Win32.WS_CHILD | Win32.WS_VSCROLL | Win32.WS_HSCROLL | Win32.ES_MULTILINE | Win32.ES_READONLY | Win32.ES_AUTOVSCROLL | Win32.ES_AUTOHSCROLL,
+        // v32: 去掉横向滚动，长行自动折行；否则长 NSP 名会被 EM_SCROLLCARET 滚出视野。
+        _edit = Win32.CreateWindowExW(0, "EDIT", "", Win32.WS_CHILD | Win32.WS_VSCROLL | Win32.ES_MULTILINE | Win32.ES_READONLY | Win32.ES_AUTOVSCROLL,
             0, 0, 10, 10, Window.Handle, IntPtr.Zero, Win32.GetModuleHandleW(null), IntPtr.Zero);
         Win32.SendMessageW(_edit, Win32.EM_SETLIMITTEXT, 0x400000, IntPtr.Zero);
         ApplyTheme();
@@ -415,7 +416,8 @@ internal sealed class LogView : Widget
         }
         if (lines.Length == _shown)
             return;
-        string text = string.Concat(lines.Skip(_shown).Select(l => l.Text + "\r\n"));
+        // v32: 统一换行符为 CRLF，裸 \n 与拼接的 \r\n 混用会让 EDIT 行错位。
+        string text = string.Concat(lines.Skip(_shown).Select(l => l.Text.Replace("\r\n", "\n").Replace("\n", "\r\n") + "\r\n"));
         _shown = lines.Length;
         Win32.SendMessageW(_edit, Win32.EM_SETSEL, -1, -1);
         Win32.SendMessageText(_edit, Win32.EM_REPLACESEL, 0, text);
@@ -559,10 +561,51 @@ internal sealed class ScrollMath
 
     public void End() => _dragStart = -1;
 
+    /// <summary>What the keys do to anything scrolled: a line up or down, a page, the top or the bottom. False for any other key.</summary>
+    public bool Key(int key, int line)
+    {
+        int? to = key switch
+        {
+            Win32.VK_UP => Offset - line,
+            Win32.VK_DOWN => Offset + line,
+            0x21 => Offset - Math.Max(View - line, line),
+            0x22 => Offset + Math.Max(View - line, line),
+            Win32.VK_HOME => 0,
+            Win32.VK_END => Max,
+            _ => null,
+        };
+        if (to is not { } offset)
+            return false;
+        Offset = Math.Clamp(offset, 0, Max);
+        return true;
+    }
+
     private Rect Thumb(Rect area)
     {
         int height = Math.Max((int)((long)area.H * View / Math.Max(Content, 1)), area.W * 4);
         int y = area.Y + (int)((long)(area.H - height) * Offset / Math.Max(Max, 1));
         return new Rect(area.Right - area.W, y, area.W, height);
+    }
+}
+
+/// <summary>The strip along the edge of something scrolled, where its bar is grabbed and dragged, and drawn bolder while the pointer is on it.</summary>
+internal sealed class ScrollStrip(ScrollMath scroll) : Widget
+{
+    private Rect Bar => new(Bounds.Right - S(4), Bounds.Y + S(4), S(4), Bounds.H - S(8));
+
+    public override void Paint(Gfx g) => scroll.Paint(g, Bar, IsHovered || scroll.Dragging);
+
+    public override void MouseDown(int x, int y) => scroll.Begin(Bar, x, y, S(14));
+
+    public override void MouseMove(int x, int y)
+    {
+        if (scroll.Dragging)
+            scroll.Drag(Bar, y);
+    }
+
+    public override void MouseUp(int x, int y)
+    {
+        scroll.End();
+        Window.Relayout();
     }
 }

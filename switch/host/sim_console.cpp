@@ -31,6 +31,10 @@ void writeAll(const std::string& path, const void* data, size_t size) {
 
 std::string keyName(const MetaKey& key) { return format("%016llx_%u_%d", (unsigned long long)key.id, key.version, key.type); }
 
+/// Holds room the way the console's own (NxWriter) does: all of it for a known size, and for one that isn't known yet, steps of this as it
+/// grows, as roomToHold allows.
+constexpr i64 GrowBy = 1LL << 30;
+
 class SimWriter : public ContentWriter {
 public:
     SimWriter(SimConsole& console, Storage storage, std::string token, i64 size) : _console(console), _storage(storage), _token(std::move(token)), _size(size) {}
@@ -38,14 +42,25 @@ public:
     /// A step of its own, as on a console, so the power can go between the journal knowing of it and its being made.
     void create() override {
         _console.tick();
+        i64 total = _console.totalBytes(_storage);
+        if (_size < 0 && total <= 0)
+            throw ToolError(roomNotKnown(storageName(_storage), "no answer"));
+        i64 held = _size >= 0 ? _size : roomToHold(0, 0, GrowBy, _console.freeForWriter(_storage), roomToKeepOn(total));
+        if (held < 0)
+            throw ToolError(noRoomToKeep(storageName(_storage), roomToKeepOn(total), total));
+        if (_size >= 0 && held > _console.freeBytes(_storage))
+            throw ToolError("Couldn't get room for a new copy (2005-0007)");
         _file.reset(new sys::File(_console.placeholderPath(_storage, _token), sys::File::Mode::Create));
+        hold(held);
     }
 
     ~SimWriter() override {
         if (_file) {
             _file.reset();
-            if (!_console.powerLost())
+            if (!_console.powerLost()) {
                 sys::removeFile(_console.placeholderPath(_storage, _token));
+                hold(0);
+            }
         }
     }
 
@@ -54,11 +69,15 @@ public:
     void write(i64 offset, const void* data, size_t size) override {
         _console.tick();
         i64 end = offset + (i64)size;
-        i64 free = _console.freeFor(_storage);
-        if (free >= 0 && end > free)
-            throw ToolError("There isn't enough room to write the new copy");
-        if (_size >= 0 && end > _size)
-            throw ToolError("Internal error: more was written than the placeholder was made for");
+        if (end > _room) {
+            if (_size >= 0)
+                throw ToolError("Internal error: more was written than the placeholder was made for");
+            i64 total = _console.totalBytes(_storage);
+            i64 wanted = roomToHold(_room, end, GrowBy, _console.freeForWriter(_storage), roomToKeepOn(total));
+            if (wanted < 0)
+                throw ToolError(noRoomToKeep(storageName(_storage), roomToKeepOn(total), total));
+            hold(wanted);
+        }
         _file->write(offset, data, size);
         _end = std::max(_end, end);
         _writes.emplace_back(offset, end);
@@ -68,6 +87,7 @@ public:
         _console.tick();
         _file->setSize(size);
         _size = size;
+        hold(size);
     }
 
     void holdAs(const ContentId& temporary) override {
@@ -99,10 +119,17 @@ public:
     }
 
 private:
+    /// What the placeholder takes on the storage from now on.
+    void hold(i64 bytes) {
+        _console.take(_storage, bytes - _room);
+        _room = bytes;
+    }
+
     SimConsole& _console;
     Storage _storage;
     std::string _token;
     i64 _size;
+    i64 _room = 0;
     std::unique_ptr<sys::File> _file;
     i64 _end = 0;
     std::vector<std::pair<i64, i64>> _writes;
@@ -261,6 +288,32 @@ std::vector<u64> SimConsole::listApplications() {
     return list;
 }
 
+std::vector<InstalledPart> SimConsole::installedParts() {
+    tick();
+    if (partsRefused)
+        throw ToolError("Couldn't read what's installed on the SD card (2005-0002)");
+    std::vector<InstalledPart> parts;
+    for (Storage storage : {Storage::Nand, Storage::Sd}) {
+        for (auto& entry : sys::list(storageFolder(storage) + "/metas")) {
+            unsigned long long id;
+            unsigned version;
+            int type;
+            if (sscanf(entry.name.c_str(), "%llx_%u_%d", &id, &version, &type) != 3)
+                continue;
+            InstalledPart part;
+            part.key.id = id;
+            part.key.version = version;
+            part.key.type = (u8)type;
+            part.storage = storage;
+            // As the console's content list has it: a game is its own, and an update or DLC names its game first thing after the header.
+            Bytes blob = readAll(metaPath(storage, part.key));
+            part.applicationId = type == Cnmt::MetaApplication ? id : blob.size() >= 16 ? rd64(blob.data() + 8) : 0;
+            parts.push_back(part);
+        }
+    }
+    return parts;
+}
+
 InstalledGame SimConsole::describe(u64 applicationId) {
     tick();
     InstalledGame game;
@@ -268,10 +321,26 @@ InstalledGame SimConsole::describe(u64 applicationId) {
     if (applicationId == runsThrough)
         game.blocked = "hacBrewPackLZ is open through this game: open it from another one";
     for (auto& record : records(applicationId)) {
-        Bytes blob = readAll(metaPath(record.second, record.first));
         InstalledMeta meta;
         meta.key = record.first;
         meta.storage = record.second;
+        // As the console has it: where its list says first, then the SD card, then its own storage. A game card's part with the card out is
+        // listed without its contents, a part not there at all is noted as such, and one it won't say anything about is neither.
+        if (std::any_of(_unanswered.begin(), _unanswered.end(), [&](const MetaKey& key) { return key == record.first; }))
+            continue;
+        std::vector<Storage> places{record.second};
+        if (record.second != Storage::GameCard)
+            places.insert(places.end(), {Storage::Sd, Storage::Nand});
+        auto there = std::find_if(places.begin(), places.end(), [&](Storage storage) { return sys::exists(metaPath(storage, record.first)); });
+        if (there == places.end()) {
+            if (record.second == Storage::GameCard)
+                game.metas.push_back(meta);
+            else
+                game.emptyRecords.push_back(record);
+            continue;
+        }
+        meta.storage = *there;
+        Bytes blob = readAll(metaPath(meta.storage, record.first));
         int extended = rd16(blob.data());
         int count = rd16(blob.data() + 2);
         if (meta.key.type == Cnmt::MetaApplication)
@@ -292,6 +361,8 @@ InstalledGame SimConsole::describe(u64 applicationId) {
 
 void SimConsole::readControl(InstalledGame& game) {
     tick();
+    if (int slow = slowControlMs.load())
+        sys::sleepMs(slow);
     auto appearance = _appearance.find(game.applicationId);
     game.name = appearance != _appearance.end() ? appearance->second.first : format("Game %016llx", (unsigned long long)game.applicationId);
     if (appearance != _appearance.end())
@@ -317,11 +388,32 @@ void SimConsole::addTitleKeys(TicketStore& store, const Keyset&) {
 
 i64 SimConsole::freeBytes(Storage storage) {
     tick();
-    i64 set = _free[storage == Storage::Sd ? 1 : 0];
-    return set >= 0 ? set : SimTotal;
+    int i = storage == Storage::Sd ? 1 : 0;
+    return (_free[i] >= 0 ? _free[i] : SimTotal) - _used[i];
 }
 
-i64 SimConsole::totalBytes(Storage) { return SimTotal; }
+void SimConsole::setFree(Storage storage, i64 bytes) {
+    int i = storage == Storage::Sd ? 1 : 0;
+    _free[i] = bytes;
+    _used[i] = 0;
+    _lowest[i] = bytes >= 0 ? bytes : SimTotal;
+}
+
+void SimConsole::take(Storage storage, i64 bytes) {
+    int i = storage == Storage::Sd ? 1 : 0;
+    // Copies can be written on more than one thread, and the lowest figure has to see every one of them.
+    std::lock_guard<std::mutex> hold(_takeLock);
+    _used[i] += bytes;
+    _lowest[i] = std::min(_lowest[i], (_free[i] >= 0 ? _free[i] : SimTotal) - _used[i]);
+}
+
+i64 SimConsole::freeForWriter(Storage storage) {
+    if (_refuseFreeFrom > 0 && ++_freeAsked >= _refuseFreeFrom)
+        throw ToolError(roomNotKnown(storageName(storage), "2002-3005"));
+    return freeBytes(storage);
+}
+
+i64 SimConsole::totalBytes(Storage storage) { return _total[storage == Storage::Sd ? 1 : 0]; }
 
 std::unique_ptr<ContentWriter> SimConsole::createContent(Storage storage, i64 size) {
     tick();
@@ -330,7 +422,10 @@ std::unique_ptr<ContentWriter> SimConsole::createContent(Storage storage, i64 si
 
 void SimConsole::deletePlaceholder(Storage storage, const std::string& token) {
     tick();
-    sys::removeFile(placeholderPath(storage, token));
+    std::string path = placeholderPath(storage, token);
+    i64 size = sys::exists(path) ? sys::File(path, sys::File::Mode::Read).size() : 0;
+    if (sys::removeFile(path))
+        take(storage, -size);
 }
 
 bool SimConsole::hasContent(Storage storage, const ContentId& id) {
@@ -340,7 +435,10 @@ bool SimConsole::hasContent(Storage storage, const ContentId& id) {
 
 void SimConsole::deleteContent(Storage storage, const ContentId& id) {
     tick();
-    sys::removeFile(contentPath(storage, id));
+    std::string path = contentPath(storage, id);
+    i64 size = sys::exists(path) ? sys::File(path, sys::File::Mode::Read).size() : 0;
+    if (sys::removeFile(path))
+        take(storage, -size);
 }
 
 void SimConsole::setMeta(Storage storage, const MetaKey& key, const Bytes& installMeta) {
@@ -368,6 +466,11 @@ void SimConsole::removeMeta(Storage storage, const MetaKey& key) {
 
 void SimConsole::setRecords(u64 applicationId, const std::vector<std::pair<MetaKey, Storage>>& list) {
     tick();
+    if (_refuseRecordsFrom > 0 && ++_recordsAsked >= _refuseRecordsFrom && (!_refuseRecordsOnce || _recordsAsked == _refuseRecordsFrom)) {
+        // As on a console: what it listed is taken away first (DeleteRecords), and then the new list is turned down.
+        sys::removeFile(recordsPath(applicationId));
+        throw ToolError("Couldn't tell the home menu about the new copy (2002-3005)");
+    }
     std::string text;
     for (auto& record : list)
         text += format("%016llx %u %d %d\n", (unsigned long long)record.first.id, record.first.version, record.first.type, (int)record.second);
@@ -465,9 +568,29 @@ std::string SimConsole::checkConsistent(const Keyset&) {
         }
         if (!hasBase)
             problem = format("%016llx has no base game", (unsigned long long)application);
+        // The console's list of a game that's there names nothing that isn't, which would leave it looking archived, and nothing twice.
+        for (auto& empty : game.emptyRecords)
+            problem = format("%016llx lists %016llx v%u with nothing installed behind it", (unsigned long long)application, (unsigned long long)empty.first.id, empty.first.version);
+        auto list = records(application);
+        for (size_t i = 0; i < list.size(); i++) {
+            for (size_t j = i + 1; j < list.size(); j++) {
+                if (list[i].first == list[j].first && list[i].second == list[j].second)
+                    problem = format("%016llx lists %016llx v%u twice", (unsigned long long)application, (unsigned long long)list[i].first.id, list[i].first.version);
+            }
+        }
     }
     _powerCutAt = saved;
     return problem;
+}
+
+void SimConsole::archive(u64 applicationId) {
+    for (auto& meta : describe(applicationId).metas) {
+        if (meta.storage == Storage::GameCard)
+            continue;
+        for (auto& content : meta.contents)
+            sys::removeFile(contentPath(meta.storage, content.id));
+        sys::removeFile(metaPath(meta.storage, meta.key));
+    }
 }
 
 std::vector<std::string> SimConsole::strayFiles() {

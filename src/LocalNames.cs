@@ -12,6 +12,9 @@ internal static class LocalNames
         "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     };
 
+    /// <summary>A name Windows takes for a device, such as Con, in any letters.</summary>
+    public static bool IsDeviceName(string name) => Reserved.Contains(name);
+
     public static StringComparer PathComparer =>
         OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
 
@@ -52,33 +55,25 @@ internal static class LocalNames
     /// <summary>
     /// Where a file this saves goes: the path given if nothing's there, or else the same name with " (2)", " (3)" and on before its
     /// extension. What's there already is somebody's, and may well be what's being read, such as an original game named the way this
-    /// names what it makes. Only a path given exactly (-o) is written over.
+    /// names what it makes. Only a path given exactly (-o) is written over. For a file being renamed, <paramref name="own"/>, its own name is
+    /// as good as free, so one called so already keeps its name, and <paramref name="taken"/> are names already given to others.
     /// </summary>
-    public static string FreePath(string path)
+    public static string FreePath(string path, string? own = null, ISet<string>? taken = null)
     {
         string folder = Path.GetDirectoryName(Path.GetFullPath(path))!;
         string stem = Path.GetFileNameWithoutExtension(path), extension = Path.GetExtension(path);
         for (int copy = 1; copy <= MostCopies; copy++)
         {
             string candidate = copy == 1 ? path : Path.Combine(folder, $"{stem} ({copy}){extension}");
-            if (!File.Exists(candidate) && !Directory.Exists(candidate))
+            if (own is not null && PathComparer.Equals(Path.GetFullPath(candidate), Path.GetFullPath(own)))
+                return candidate;
+            if (!File.Exists(candidate) && !Directory.Exists(candidate) && taken?.Contains(candidate) != true)
                 return candidate;
         }
         throw new ToolException($"'{folder}' has {MostCopies} files called '{stem}' already, with a number after it. Delete some, or choose another NSP folder");
     }
 
     private const int MostCopies = 999;
-
-    /// <summary>
-    /// The name a file was saved under, as <see cref="FreePath"/> may have made it: without a " (…)" just before its extension, as in
-    /// "Game [LZ4] (2).nsp". Versions before 1.5 put " (converted)" there.
-    /// </summary>
-    public static string WithoutCopyNumber(string fileName)
-    {
-        string extension = Path.GetExtension(fileName), stem = Path.GetFileNameWithoutExtension(fileName);
-        int open = stem.LastIndexOf(" (", StringComparison.Ordinal);
-        return open > 0 && stem.EndsWith(')') ? stem[..open] + extension : fileName;
-    }
 
     public static string Combine(string root, string relative)
     {

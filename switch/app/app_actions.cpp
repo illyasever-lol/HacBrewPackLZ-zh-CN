@@ -2,6 +2,7 @@
 #include "app_internal.h"
 
 #include <cmath>
+#include <utility>
 
 #include "../core/remote.h"
 
@@ -19,10 +20,17 @@ void App::showMessage(const std::string& title, const std::string& text) {
     _dirty = true;
 }
 
-void App::showToast(const std::string& text) {
-    constexpr double ToastSeconds = 2.2;
+void App::showToast(const std::string& text, double seconds, const char* button, size_t buttonAt, size_t labelLength) {
+    // v39: a find() that missed returns npos; adding labelLength to it would wrap around and pass the draw-time check.
+    // Normalize any out-of-range button mark to "no button" so the message still shows as plain text.
+    if (button && (buttonAt == std::string::npos || buttonAt > text.size() || labelLength > text.size() - buttonAt))
+        button = nullptr;
     _toast = text;
-    _toastUntil = _time + ToastSeconds;
+    _toastUntil = _time + seconds;
+    _toastButton = button;
+    _toastButtonAt = button ? buttonAt : 0;
+    _toastLabelLength = button ? labelLength : 0;
+    _toastButtonWith = button ? text : std::string();
     _dirty = true;
 }
 
@@ -52,35 +60,153 @@ void App::toggleRow(int index) {
     Row& row = *rows[(size_t)index];
     if (!row.blocked.empty())
         return;
-    row.ticked = !row.ticked;
-    row.byHand = true;
+    tickByHandLocked(row, !row.ticked);
     row.tickedAt = _time;
+    takeTicksLocked(&row);
     _dirty = true;
 }
 
-void App::tickAll(bool ticked) {
+int App::shownIndexOf(const std::string& key) {
+    sys::Lock lock(_mutex);
+    auto rows = visibleRowsLocked(_tab);
+    for (int i = 0; i < (int)rows.size(); i++) {
+        if (rows[(size_t)i]->key == key)
+            return i;
+    }
+    return -1;
+}
+
+void App::tickByHandLocked(Row& row, bool ticked) {
+    row.ticked = ticked;
+    row.byHand = true;
+    row.lostTick = false;
+    _savedTicks.erase(row.key);
+}
+
+/// True if it said the note about ticks, rather than leave the button to say what it did.
+bool App::tickAll(bool ticked) {
     sys::Lock lock(_mutex);
     for (auto* row : visibleRowsLocked(_tab)) {
-        if (row->blocked.empty()) {
-            row->ticked = ticked;
-            row->byHand = true;
-        }
+        if (row->blocked.empty())
+            tickByHandLocked(*row, ticked);
     }
     _dirty = true;
+    return takeTicksLocked(nullptr);
 }
 
+/// A game ticked or unticked by hand makes the ticks on its list the person's (Row::yours), Installed games and Game files each on their own.
+/// A game still waiting for its first look, that nobody ticked or unticked, only has a placeholder tick: its first look decides it, and then
+/// it's held too (Row::yoursAfterLook). One hidden under 1 MB that was never looked at turns up later, so it's unticked, as one that comes
+/// onto the list afterwards is (bringIn). Y then offers Worth it only, which hands the list back. The first time after the app opens that this
+/// stops a game being ticked by itself, a note says so, with Worth it only drawn as Y is at the bottom: one whose first look would tick it,
+/// or, measuring with Thorough, one still to be read in full, or whose first look may leave it to be. Not with compression off, when Y has no
+/// Worth it only. True if it's said.
+bool App::takeTicksLocked(const Row* changed) {
+    bool wouldTick = false;
+    for (auto& row : _rows) {
+        if (row.tab != _tab || row.yours)
+            continue;
+        // While just one game is being done, by the tick it had before, which is put back afterwards.
+        auto saved = _savedTicks.find(row.key);
+        bool ticked = saved != _savedTicks.end() ? saved->second.first : row.ticked, byHand = saved != _savedTicks.end() ? saved->second.second : row.byHand;
+        bool hidden = _settings.hideSmall && row.tiny;
+        bool firstLook = !hidden && row.ready && !row.hasEstimate && row.blocked.empty() && row.state == RowState::Ready;
+        bool waiting = firstLook || (_settings.thorough && unmeasuredLocked(row));
+        // A game its makers compressed is only ever ticked by hand, so the app wouldn't have ticked it.
+        bool theirs = row.byMakers || (row.hasEstimate && row.estimate.byMakers && !row.estimate.alreadyCompressed);
+        wouldTick = wouldTick || (&row != changed && waiting && !theirs && (!ticked || (_settings.thorough && firstLook && !byHand)));
+        // One that couldn't be done when the list became the person's, as it's blocked, or hidden under 1 MB, was never shown ticked, so it's
+        // unticked and theirs. Its first look, once it can be done, doesn't tick it.
+        if ((hidden || !row.blocked.empty()) && !row.hasEstimate && !byHand) {
+            row.ticked = false;
+            row.yours = true;
+        } else if (!row.hasEstimate && !byHand && (row.state == RowState::Ready || row.state == RowState::Working)) {
+            row.yoursAfterLook = true;
+        } else {
+            row.yours = true;
+        }
+    }
+    // Y goes on from where it was once Worth it only has been offered.
+    if (!_listYours[_tab] && _settings.compress) {
+        _tickSkipped[_tab] = _tickStep[_tab];
+        _tickStep[_tab] = (int)TickAction::WorthIt;
+    }
+    _listYours[_tab] = true;
+    if (!wouldTick || _ticksNoted || !_settings.compress)
+        return false;
+    _ticksNoted = true;
+    // v39: note must contain the label in full, otherwise note.find(label) is npos and drawToast() overflows.
+    const std::string note = "现在不会自动勾选其他游戏。仅勾选值得处理的会重新开启这一行为。";
+    const std::string label = tickActionLabel(TickAction::WorthIt);
+    showToast(note, 5, "Y", note.find(label), label.size());
+    return true;
+}
+
+/// Ticks what's worth it, and hands ticking on the list back to the app, until a game on it is ticked or unticked by hand again.
 void App::tickWorthIt() {
     sys::Lock lock(_mutex);
-    for (auto* row : visibleRowsLocked(_tab))
-        row->byHand = false;
+    handBackLocked(_tab);
+    judgeAllLocked();
+}
+
+/// Ticking on the list goes back to the app: a game ticked or unticked by hand keeps its tick, and every other is the app's to judge.
+void App::handBackLocked(int tab) {
+    _listYours[tab] = false;
+    for (auto& row : _rows) {
+        if (row.tab != tab)
+            continue;
+        // Doing just one game first puts back what that changed.
+        auto saved = _savedTicks.find(row.key);
+        if (saved != _savedTicks.end()) {
+            restoreTickLocked(row, saved->second);
+            _savedTicks.erase(saved);
+        }
+        row.yours = row.yoursAfterLook = false;
+        if (!leftOffListLocked(row))
+            row.byHand = false;
+    }
+    // A game off the list for now comes back as the app's to tick, unless it was ticked or unticked by hand.
+    for (auto held = _heldTicks.begin(); held != _heldTicks.end();) {
+        if (held->first.rfind(format("%d ", tab), 0) != 0) {
+            ++held;
+            continue;
+        }
+        held->second.yours = held->second.yoursAfterLook = false;
+        held = held->second.byHand ? std::next(held) : _heldTicks.erase(held);
+    }
+}
+
+/// A list that's the person's and has no games left once they've deleted, uninstalled or hidden them one at a time hands ticking back, as
+/// Remove all does on the PC. A game that comes onto it next is ticked as on a fresh list, and Y starts again from where it was before the list
+/// became theirs. Not while a game that went off it while it was theirs is only away for now, on a drive or PC that's gone (keepTickLocked), nor
+/// while the list is still coming up or the card turned it down, as the games may still be there.
+void App::handBackIfEmptyLocked(int tab) {
+    if (!_listYours[tab])
+        return;
+    for (auto& row : _rows) {
+        if (row.tab == tab && inViewLocked(row, View::Everything))
+            return;
+    }
+    std::string onTab = format("%d ", tab);
+    for (auto& held : _heldTicks) {
+        if (held.first.rfind(onTab, 0) == 0 && (held.second.yours || held.second.yoursAfterLook))
+            return;
+    }
+    handBackLocked(tab);
+    if (_tickSkipped[tab] >= 0)
+        _tickStep[tab] = _tickSkipped[tab];
+    _tickSkipped[tab] = -1;
     judgeAllLocked();
 }
 
 bool App::tickActionChangesLocked(TickAction action) {
+    // On a list that's the person's, it always hands ticking back, even if no tick changes.
+    if (action == TickAction::WorthIt && _listYours[_tab])
+        return true;
     for (auto* row : visibleRowsLocked(_tab)) {
         if (!row->blocked.empty())
             continue;
-        bool wanted = action == TickAction::All || (action == TickAction::WorthIt && row->belowMinimum.empty() && !row->notSure && row->state != RowState::Done);
+        bool wanted = action == TickAction::All || (action == TickAction::WorthIt && worthTicking(*row));
         if (row->ticked != wanted)
             return true;
     }
@@ -93,6 +219,9 @@ int App::tickActionCount() const { return _settings.compress ? 3 : 2; }
 /// What pressing the button would do next, leaving out whatever wouldn't change anything.
 App::TickAction App::nextTickActionLocked() {
     static const TickAction order[] = {TickAction::All, TickAction::None, TickAction::WorthIt};
+    // On a list that's the person's it's Worth it only, as the note says, compression turned on since included.
+    if (_listYours[_tab] && _settings.compress)
+        return TickAction::WorthIt;
     int count = tickActionCount();
     for (int i = 0; i < count; i++) {
         TickAction action = order[(_tickStep[_tab] + i) % count];
@@ -119,16 +248,19 @@ void App::cycleTicks() {
     {
         sys::Lock lock(_mutex);
         action = nextTickActionLocked();
-        _tickStep[_tab] = ((int)action + 1) % tickActionCount();
+        _tickStep[_tab] = action == TickAction::WorthIt && _tickSkipped[_tab] >= 0 ? _tickSkipped[_tab] : ((int)action + 1) % tickActionCount();
+        _tickSkipped[_tab] = -1;
     }
     switch (action) {
         case TickAction::All:
-            tickAll(true);
-            showToast("全部勾选");
+            if (!tickAll(true))
+                showToast("全部勾选");
+
             break;
         case TickAction::None:
-            tickAll(false);
-            showToast("全部不勾选");
+            if (!tickAll(false))
+                showToast("全部不勾选");
+
             break;
         case TickAction::WorthIt:
             tickWorthIt();
@@ -137,33 +269,29 @@ void App::cycleTicks() {
     }
 }
 
-/// What's done to ticked games, done to the one selected, leaving the rest ticked as they were afterwards.
-void App::onlyTheSelected(std::function<void()> action) {
-    {
-        sys::Lock lock(_mutex);
-        auto rows = visibleRowsLocked(_tab);
-        int index = _focus[_tab];
-        if (index < 0 || index >= (int)rows.size())
-            return;
-        _savedTicks.clear();
-        for (int i = 0; i < (int)rows.size(); i++) {
-            Row& row = *rows[(size_t)i];
-            _savedTicks.emplace_back(row.key, std::make_pair(row.ticked, row.byHand));
-            row.ticked = i == index;
-            row.byHand = true;
-        }
-        _dirty = true;
+/// What's done to ticked games, done to the one given, the game that was selected or on the screen, leaving the rest ticked as they were
+/// afterwards. By its key, as the list may have moved it since.
+void App::onlyThis(const std::string& key, std::function<void()> action) {
+    // Moved out of the view meanwhile, as measuring moves a game found not worth it to Done, it's done from Everything, with the pointer on it.
+    if (shownIndexOf(key) < 0) {
+        showList(_tab, View::Everything);
+        _focus[_tab] = std::max(shownIndexOf(key), 0);
+        keepFocusVisible();
     }
-    action();
+    if (shownIndexOf(key) < 0) {
+        showMessage("该游戏已不在列表中", "它可能位于已拔出的移动硬盘或电脑上。可在 + 菜单中刷新列表后重新查找。");
+        return;
+    }
+    onlyThese({key}, std::move(action));
 }
 
-/// Only the games given are ticked, for as long as it takes to act on them, as the overview does with what it counts.
+/// Only the games given are ticked, for as long as it takes to act on them, as the overview does with what it counts. Done again before the
+/// ticks are put back, what was ticked before either is what's put back.
 void App::onlyThese(const std::vector<std::string>& keys, std::function<void()> action) {
     {
         sys::Lock lock(_mutex);
-        _savedTicks.clear();
         for (auto* row : visibleRowsLocked(_tab)) {
-            _savedTicks.emplace_back(row->key, std::make_pair(row->ticked, row->byHand));
+            _savedTicks.emplace(row->key, std::make_pair(row->ticked, row->byHand));
             row->ticked = std::find(keys.begin(), keys.end(), row->key) != keys.end();
             row->byHand = true;
         }
@@ -172,17 +300,27 @@ void App::onlyThese(const std::vector<std::string>& keys, std::function<void()> 
     action();
 }
 
+/// The ticks as they were before doing just one game, once that's done. Not on a game the person has ticked or unticked since (tickByHandLocked),
+/// one a job has done, or one that can't be done any more, which stays unticked.
 void App::restoreTicks() {
     sys::Lock lock(_mutex);
     for (auto& saved : _savedTicks) {
-        Row* row = findLocked(saved.first);
-        if (row && row->state != RowState::Done) {
-            row->ticked = saved.second.first;
-            row->byHand = saved.second.second;
-        }
+        if (Row* row = findLocked(saved.first))
+            restoreTickLocked(*row, saved.second);
     }
     _savedTicks.clear();
     judgeAllLocked();
+}
+
+void App::restoreTickLocked(Row& row, std::pair<bool, bool> saved) {
+    if (row.state == RowState::Done)
+        return;
+    row.byHand = saved.second;
+    bool usable = (row.blocked.empty() || passingBlock(row.blocked)) && !(row.state == RowState::Failed && cantBeUsed(row.message));
+    row.ticked = usable && saved.first;
+    // A tick a damaged DLC takes is kept for turning Game and DLC in one file off.
+    if (saved.first && !usable && row.stoppedByItsDlc())
+        row.lostTick = true;
 }
 
 std::vector<std::string> App::tickedGames() {
@@ -453,8 +591,8 @@ App::Overview App::workOutOverviewLocked() {
                 done++;
                 // What compressing has freed so far, which each copy says.
                 freed += row.state == RowState::Done ? row.freed : row.hasEstimate ? row.estimate.freedBytes : 0;
-                // A copy an older version made waits under Done until it's known to be worth compressing again, and counts for Measure.
-                if (row.hasEstimate && row.notSure && row.estimate.olderCopy && row.blocked.empty())
+                // This tool's copy that could be made again waits under Done until that's known to be worth it, and counts for Measure.
+                if (row.notSure && row.ownCopyAgain() && row.blocked.empty())
                     notSure++;
                 // DLC on its own isn't a game that can be found installed.
                 bool dlcAlone = row.extracted.empty() && row.titleId != row.application;
@@ -467,7 +605,8 @@ App::Overview App::workOutOverviewLocked() {
             // What a first look can't vouch for has a line of its own, which measures it.
             if (row.hasEstimate && row.notSure && row.blocked.empty())
                 notSure++;
-            // So does what its developer compressed that's worth compressing again, as it's left unticked: its updates then need its original.
+            // So does what its developer or another tool compressed that's worth compressing again, as it's left unticked: its updates would
+            // then need the original game.
             if (!row.ticked && row.blocked.empty() && row.hasEstimate && row.estimate.byMakers && !row.estimate.alreadyCompressed && !row.notSure && _settings.compress) {
                 developer++;
                 developerKeys.push_back(row.key);
@@ -521,11 +660,12 @@ App::Overview App::workOutOverviewLocked() {
         } else if (toDo > 0) {
             add(OverviewLine::ToDo, format("%d 个游戏，未勾选", toDo), "打开列表勾选要处理的游戏");
         }
-        // What its developer compressed, worth compressing again but not ticked, first of what's at the bottom, as it's to do: A opens the list,
-        // where each says why it isn't ticked.
+        // What its developer or another tool compressed, worth compressing again but not ticked, first of what's at the bottom, as it's to do:
+        // A opens the list, where each says why it isn't ticked. Who compressed it is for Details.
         if (developer > 0) {
             add(OverviewLine::Developer, developer == 1 ? std::string("1 个由开发者压缩，未勾选")
                                                         : format("%d 个由开发者压缩，未勾选", developer))
+
                 .keys = developerKeys;
         }
         // Copies an older version left saying they need their update come first of what's at the bottom, as those games don't start at all.
@@ -739,6 +879,7 @@ void App::hideFocused() {
     _hidden.insert(key);
     saveHiddenLocked();
     _rows.erase(std::remove_if(_rows.begin(), _rows.end(), [&](const Row& r) { return r.key == key; }), _rows.end());
+    handBackIfEmptyLocked(_tab);
     _focus[_tab] = std::max(0, std::min(index, (int)rows.size() - 2));
     _listChanged = true;
     _dirty = true;
@@ -825,17 +966,20 @@ void App::analyzeAgain() {
         for (auto* row : chosenLocked(anyTicked)) {
             _cache.erase(cacheKey(*row));
             _cache.erase(cacheKey(*row) + OneFileFailure);
+            _cache.erase(dlcFailureKeyLocked(*row));
             _previousAnswers.erase(cacheKey(*row));
             // It keeps its place until its new answer, rather than the list going by name until every game on it has one.
             if (row->hasEstimate)
                 row->kept = Row::Kept{gainRank(*row), row->estimate.sureSavedFraction(), isCompressed(*row)};
             row->hasEstimate = false;
             row->belowMinimum.clear();
-            row->byHand = false;
             if (row->state == RowState::Failed)
                 row->state = RowState::Ready;
             row->message.clear();
-            if (!anyTicked)
+            // Its failure is gone, and with it what a damaged DLC took.
+            row->lostTick = false;
+            // Ticks that are the person's stay as they left them, whoever's list it is.
+            if (!anyTicked && !row->chosen())
                 row->ticked = row->state != RowState::Done;
             count++;
         }
@@ -1017,14 +1161,24 @@ void App::pressQuit() {
 }
 
 void App::beginJob(JobKind kind, const std::vector<std::string>& keys, std::function<void()> work) {
+    // "First time on this console?" is said until a job of them has really started, not when one was only asked about.
+    if (kind == JobKind::Compressing && !_settings.warned) {
+        _settings.warned = true;
+        saveSettings();
+    }
     prepareJob(keys, kind);
     _screen = Screen::Job;
     runInBackground(kind, std::move(work));
 }
 
 void App::beginCompress(const std::vector<std::string>& keys) {
+    bool anyway = std::exchange(_goOnAnywayJob, false);
+    // What stays free is set on the worker as the job starts, and put back when it ends, so nothing before or after it goes by it.
     if (!keys.empty())
-        beginJob(JobKind::Compressing, keys, [this, keys] { compress(keys); });
+        beginJob(JobKind::Compressing, keys, [this, keys, anyway] {
+            keepingTheLeast = anyway;
+            compress(keys);
+        });
 }
 
 void App::beginCheck() {
@@ -1078,13 +1232,15 @@ bool App::askAboutGamesWithoutUpdates() {
         bool anyLeft = false;
         {
             sys::Lock lock(_mutex);
+            // The person's answer, as unticking them by hand would be. Doing just one game, the rest of the list isn't taken by it.
+            bool justOne = !_savedTicks.empty();
             for (auto* row : visibleRowsLocked(_tab)) {
-                if (sameSize(*row)) {
-                    row->ticked = false;
-                    row->byHand = true;
-                }
+                if (sameSize(*row))
+                    tickByHandLocked(*row, false);
                 anyLeft = anyLeft || (row->ticked && row->blocked.empty());
             }
+            if (!justOne)
+                takeTicksLocked(nullptr);
             _dirty = true;
         }
         if (anyLeft)
@@ -1108,8 +1264,8 @@ std::vector<std::string> App::notSureKeysLocked(int tab, bool readyOnly) {
     for (auto& row : _rows) {
         if (readyOnly && row.state != RowState::Ready)
             continue;
-        // A copy an older version made waits under Done, and is measured all the same.
-        if (row.tab == tab && row.hasEstimate && row.notSure && row.blocked.empty() && (inViewLocked(row, View::ToDo) || (row.estimate.olderCopy && inViewLocked(row, View::Done))))
+        // This tool's copy that could be made again waits under Done, and is measured all the same.
+        if (row.tab == tab && row.hasEstimate && row.notSure && row.blocked.empty() && (inViewLocked(row, View::ToDo) || (row.ownCopyAgain() && inViewLocked(row, View::Done))))
             rows.push_back(&row);
     }
     // The nearer a first look puts one to being worth it, the likelier reading all of it finds it is, so stopping part way leaves the least behind.
@@ -1134,27 +1290,31 @@ bool App::unmeasuredLocked(const Row& row) {
     // Nor is one that reading in full can need a temporary copy on the SD card for: a number isn't worth wearing the card for.
     if (temporaryCopy(row) > 0)
         return false;
-    // Wherever it's shown: what's under Done, such as a copy an older version made or one its developer compressed, is measured all the same.
+    // Wherever it's shown: what's under Done, such as this tool's copy that could be made again, is measured all the same.
     return inViewLocked(row, View::Everything);
 }
 
 std::string App::nothingToGainReason(const Row& row, const SizeEstimate& estimate) {
     if (row.tab != TabInstalled || !estimate.alreadyCompressed)
         return "";
-    // One its developer compressed is worked out like any other game now, so this is only one remembered from before.
-    if (estimate.byMakers)
-        return "由开发者压缩：无收益";
+    return estimate.freedBytes > 0 ? "由开发者压缩：无收益" : "已压缩：无收益";
+
     return estimate.freedBytes > 0 ? "已压缩：无收益" : "无可压缩的游戏数据";
 }
 
 /// What's compressed already by this version, or has no game data to compress, has nothing to gain whoever ticked it. One ticked by itself
-/// that's settled as not worth it is left out too, as the job would leave it out. One ticked by hand otherwise is done whatever it saves.
+/// that's settled as not worth it is left out too, as the job would leave it out. One whose tick is the person's otherwise is done whatever it
+/// saves.
 std::string App::leftAsItIsLocked(const Row& row) {
     if (!_settings.compress || !row.hasEstimate)
         return "";
     std::string why = nothingToGainReason(row, row.estimate);
-    if (why.empty() && !row.byHand && !_installNow && !row.notSure && !row.belowMinimum.empty() && !compressedToInstallLocked(row))
+    if (why.empty() && !row.chosen() && !_installNow && !row.notSure && !row.belowMinimum.empty() && !compressedToInstallLocked(row))
         why = row.belowMinimum;
+    // One its developer or another tool compressed is made again only when it's ticked by hand, as compressOne has it.
+    bool asItIs = row.tab != TabInstalled && goesOnConsole(row);
+    if (why.empty() && !row.byHand && !_installNow && !asItIs && row.estimate.byMakers && !row.estimate.alreadyCompressed)
+        why = UpdatesNeedOriginal;
     return why;
 }
 
@@ -1214,7 +1374,9 @@ void App::explainMeasuring(int tab) {
         dialog->title = "正在测量精确数值";
         dialog->paragraphs.push_back("初览每个游戏很快，但只有通读全部内容才能算出可节省多少：1 GB 以下的游戏可精确到字节，"
                                      "更大的游戏误差不到百分之一。程序打开期间会自动进行，优先处理可能改变结论的游戏，"
-                                     "并勾选值得处理的游戏；你启动任何任务时都会让路，且只写入分析结果。");
+                                     "并勾选值得处理的游戏；你启动任何任务时都会让路，且只写入分析结果。"
+                                     "");
+
         if (left > 0)
             dialog->paragraphs.push_back(format("本列表还剩 %d 个游戏、%s 游戏数据，按当前读取速度约需 %s。", left,
                                                 formatSize(bytes).c_str(), time.c_str()));
@@ -1238,6 +1400,7 @@ void App::explainMeasuring(int tab) {
                                            "勾选后，无论节省多少都会压缩。");
         dialog->paragraphs.push_back("完整分析会在程序打开期间自动通读每个游戏，不写入任何内容，并勾选值得处理的游戏。它位于"
                                      "设置 → 分析。");
+
         dialog->choices.push_back({"Turn it on", [this] {
             _settings.thorough = true;
             saveSettings();
@@ -1252,6 +1415,21 @@ void App::explainMeasuring(int tab) {
 
 /// Said after what more needs to be free, when that's for a temporary copy as well as the game.
 static const char* const CopyCounted = " 其中包含处理紧凑游戏时临时副本所需的空间。";
+
+/// What's said about what always stays free, when it's the 2% of the console's storage (roomToKeepOn), and what else can be done then.
+static std::string keptToo(i64 kept, i64 total, bool replacing) {
+    if (kept <= RoomToKeep)
+        return "";
+    return format(" 本程序运行时始终保留 %s 空闲空间。%s", keptFree(kept, total).c_str(), replacing ? "也可在电脑上压缩它们。" : "");
+}
+
+/// What's said when what more needs to be free is for a game not analyzed yet: what its copy is counted at, and when it helps, what to do.
+static std::string guessSaid(i64 guessed, const std::string& name, bool one, bool tryAgain) {
+    if (guessed <= 0)
+        return "";
+    return format(" %s 尚未分析，其副本按最多 %s 计算。%s", one ? "此游戏" : name.c_str(), formatSize(guessed).c_str(),
+                  tryAgain ? " 分析后请重试。" : "");
+}
 
 void App::askToCompress(bool toConsole) {
     if (_workerRunning)
@@ -1330,9 +1508,13 @@ void App::askToCompress(bool toConsole) {
             return;
         }
     }
+    // Gone on with on a nearly full card, what stays free is RoomToKeep, for this question and the job it starts only.
+    bool anyway = std::exchange(_goOnAnyway, false);
+    keepingTheLeast = anyway;
     _consoleOnce = toConsole;
     RoomPlan plan = planRoom();
     _consoleOnce = false;
+    keepingTheLeast = false;
     // The SD card hasn't room for some of them, and the console has: they can go there instead, this time.
     if (installing && !toConsole && !_settings.installToConsole && !plan.wontFit.empty() && plan.reason == "SD 卡") {
         _consoleOnce = true;
@@ -1342,10 +1524,13 @@ void App::askToCompress(bool toConsole) {
             auto offer = std::make_unique<Dialog>();
             offer->title = "改为安装到主机？";
             offer->paragraphs.push_back(format("%s：SD 卡缺少 %s，主机空间足够。", someNames(plan.wontFit, 3).c_str(),
-                                               formatSize(plan.mostNeeded).c_str()));
+                                               formatSize(plan.mostNeeded).c_str(),
+                                               guessSaid(plan.guessed, plan.guessedName, plan.wontFit.size() == 1, false).c_str(),
+                                               keptToo(plan.kept, plan.keptTotal, false).c_str()));
             offer->paragraphs.push_back("仅对本次生效；游戏安装位置由「设置 → 安装游戏到」决定。");
             offer->choices.push_back({"安装到主机", [this] { askToCompress(true); }});
             offer->choices.push_back({"暂不", nullptr});
+
             offer->cancelChoice = 1;
             _dialog = std::move(offer);
             _dirty = true;
@@ -1354,13 +1539,47 @@ void App::askToCompress(bool toConsole) {
     }
     std::string notFitting = someNames(plan.wontFit, 3);
     bool tooLarge = plan.reason.find("can't hold") != std::string::npos;
+    // What's left out only for the 2% that stays free would fit keeping RoomToKeep: going on is the person's call, said plainly first.
+    if (!anyway && !tooLarge && !plan.wontFit.empty() && plan.kept > RoomToKeep) {
+        keepingTheLeast = true;
+        _consoleOnce = toConsole;
+        RoomPlan loose = planRoom();
+        _consoleOnce = false;
+        keepingTheLeast = false;
+        if (loose.wontFit.size() < plan.wontFit.size()) {
+            std::vector<std::string> only;
+            for (auto& name : plan.wontFit) {
+                if (std::find(loose.wontFit.begin(), loose.wontFit.end(), name) == loose.wontFit.end())
+                    only.push_back(name);
+            }
+            bool card = plan.reason == "the SD card";
+            auto warning = std::make_unique<Dialog>();
+            warning->title = card ? "SD 卡即将满载" : "主机内存即将满载";
+            warning->paragraphs.push_back(format("%s：%s 上剩余空间不足 %s。%s请先腾出空间。", someNames(only, 3).c_str(),
+                                                 plan.reason.c_str(), keptFree(plan.kept, plan.keptTotal).c_str(),
+                                                 card ? "在这么满的 SD 卡上执行大任务对卡损伤很大，使用 emuMMC 时尤其如此。" : "在这么满的存储上执行大任务负担很重。"));
+            warning->paragraphs.push_back(format("继续执行本次仍会保留 %s 空闲空间。", formatSize(RoomToKeep).c_str()));
+            warning->choices.push_back({"暂不", nullptr});
+            warning->choices.push_back({"仍然继续", [this, toConsole] {
+                _goOnAnyway = true;
+                askToCompress(toConsole);
+            }});
+            warning->cancelChoice = 0;
+            _dialog = std::move(warning);
+            _dirty = true;
+            return;
+        }
+    }
     int going = (int)plan.order.size();
     if (going == 0) {
         if (tooLarge)
             showMessage("空间不足，无法容纳", notFitting + ": " + plan.reason + "。FAT32 单文件上限为 4 GB，需要改用 exFAT 或 NTFS。");
         else
             showMessage("空间不足", format("%s：缺少 %s %s空间。%s", notFitting.c_str(), formatSize(plan.mostNeeded).c_str(), plan.reason.c_str(),
-                                                          plan.countsCopy ? CopyCounted : ""));
+                                                          plan.countsCopy ? CopyCounted : "",
+                                                          guessSaid(plan.guessed, plan.guessedName, plan.wontFit.size() == 1, true).c_str(),
+                                                          keptToo(plan.kept, plan.keptTotal, replacing).c_str()));
+
         return;
     }
 
@@ -1389,13 +1608,23 @@ void App::askToCompress(bool toConsole) {
     if (extracted > 0 && !installing)
         say(std::string(extracted == 1 ? "已解包游戏的 NSP" : "每个已解包游戏的 NSP") + " 会保存到 " + folder + "，原文件夹不变。");
     if (!notFitting.empty())
-        say(notFitting + (tooLarge ? "：" + plan.reason + "，因此已跳过。"
-                                   : format("：已跳过，缺少 %s %s空间。%s", formatSize(plan.mostNeeded).c_str(), plan.reason.c_str(), plan.countsCopy ? CopyCounted : "")));
+        say(notFitting + (tooLarge ? ": " + plan.reason + "，因此已跳过。"
+                                   : format("：已跳过，缺少 %s %s空间。%s", formatSize(plan.mostNeeded).c_str(), plan.reason.c_str(),
+                                            plan.countsCopy ? CopyCounted : "",
+                                            guessSaid(plan.guessed, plan.guessedName, plan.wontFit.size() == 1, true).c_str(),
+                                            keptToo(plan.kept, plan.keptTotal, false).c_str())));
+
     if (!leftSaid.empty())
         say(leftSaid);
     // A solid NSZ with more to keep aside than there's memory for can take a temporary copy on the SD card, which is said now, as it wears the card.
     std::vector<std::string> copyNames;
     i64 mostCopy = 0;
+    // A game made one with its update keeps only the parts of the original game that update reads, and a later update can read others. Said
+    // once, however many such games the job has. On Game files with Delete it on, an original's file deleted once it's in is the bigger loss,
+    // so that's said first. Then an update file by itself, installed over its game, replaces the installed original, as Installed games does.
+    // A game on Installed games has no file, so there nothing is deleted.
+    int merged = 0;
+    bool overInstalled = false, originalDeleted = false;
     {
         sys::Lock lock(_mutex);
         for (auto& key : plan.order) {
@@ -1405,6 +1634,12 @@ void App::askToCompress(bool toConsole) {
                 copyNames.push_back(row->name);
                 mostCopy = std::max(mostCopy, copy);
             }
+            if (!row || !row->hasUpdate)
+                continue;
+            merged++;
+            overInstalled = overInstalled || (row->overInstalled && goesOnConsole(*row));
+            originalDeleted = originalDeleted || (_settings.deleteInstalled && goesOnConsole(*row) && !row->overInstalled && !row->mainFile.empty() &&
+                                                  !remote::isRemote(row->mainFile) && !isCardPath(row->mainFile));
         }
     }
     if (copyNames.size() == 1)
@@ -1417,15 +1652,21 @@ void App::askToCompress(bool toConsole) {
     const char* again = _settings.compress ? "再次压缩" : "重打包";
     if (developer == 1)
         say(developerName + format(" 由开发者压缩。在此%s后，更新需要原始游戏文件。", again));
+
     else if (developer > 1)
         say(format("其中 %d 个由开发者压缩。在此%s后，更新需要原始游戏文件。", developer, again));
+    if (merged > 0)
+        say(originalDeleted ? "后续更新可能需要原始游戏，且安装完成后会删除其文件。请先复制到电脑，或在设置中改为「保留文件」。 "
+            : replacing || overInstalled ? "后续更新可能需要原始游戏，此处会将其替换。如有原始游戏文件，请保留。"
+                                         : "后续更新可能需要原始游戏，请保留其文件。");
+
     // Only what's ticked is done. Thorough, the games a first look can't vouch for that are still to be read in full may be ticked afterwards,
-    // which is worth knowing before pressing it, unless they were unticked by hand. Not when what's ticked is to be installed as it is.
+    // which is worth knowing before pressing it, unless their ticks are the person's. Not when what's ticked is to be installed as it is.
     int toMeasure = 0;
     if (_settings.compress && _settings.thorough && !_installNow) {
         sys::Lock lock(_mutex);
         for (auto& row : _rows)
-            toMeasure += row.tab == _tab && row.notSure && !row.ticked && !row.byHand && unmeasuredLocked(row) ? 1 : 0;
+            toMeasure += row.tab == _tab && row.notSure && !row.ticked && !row.chosen() && unmeasuredLocked(row) ? 1 : 0;
     }
     if (toMeasure == 1)
         say("另有 1 个游戏可能更省空间，尚待测量：值得处理时会自动勾选。");
@@ -1438,14 +1679,45 @@ void App::askToCompress(bool toConsole) {
         say(format("当前电量 %d%%，建议接上电源，处理可能需要一段时间。", battery));
 
     std::vector<std::string> keys = plan.order;
-    dialog->choices.push_back({word, [this, keys, toConsole] {
-        if (!_settings.warned) {
-            _settings.warned = true;
-            saveSettings();
-        }
+    dialog->choices.push_back({word, [this, keys, toConsole, anyway] {
         _consoleOnce = toConsole;
+        _goOnAnywayJob = anyway;
         beginCompress(keys);
     }});
+    dialog->choices.push_back({"暂不", nullptr});
+    dialog->cancelChoice = 1;
+    _dialog = std::move(dialog);
+    _dirty = true;
+}
+
+/// What the check does, how long it takes and how much it writes, and what it can do to a fake card, before anything is written. A card
+/// without room for it is told so instead.
+void App::askToCheckCard() {
+    _menu.reset();
+    if (_workerRunning && _jobKind != JobKind::Scanning) {
+        showMessage("工作完成后", "当前任务完成后即可检查 SD 卡。");
+        return;
+    }
+    i64 free = cardCheckFree(), total = cardCheckTotal();
+    CardCheckSizes sizes = cardCheckSizes();
+    CardCheckPlan plan = planCardCheck(free, sizes);
+    if (free < 0) {
+        showMessage("无法获取 SD 卡剩余空间", "未写入任何内容，请稍后重试。");
+        return;
+    }
+    if (plan.files == 0) {
+        showMessage("可用空间不足，无法检查", format("检查需要 SD 卡上有 %s 空闲空间，当前为 %s。请释放空间后重试。",
+                                                             formatSize(sizes.file + sizes.keep).c_str(), formatSize(free).c_str()));
+        return;
+    }
+    auto dialog = std::make_unique<Dialog>();
+    dialog->title = "检查 SD 卡";
+    dialog->paragraphs.push_back("本检查会向 SD 卡空闲空间写入测试文件，再回读并删除，以找出标称容量虚高的假卡和读写失败的扇区，"
+                                 "同时测量 SD 卡的实际读写速度。");
+    dialog->paragraphs.push_back(format("约需 %s，将写入约 %s。", aboutHowLong(plan.seconds).c_str(), formatSize(plan.written).c_str()));
+    dialog->paragraphs.push_back("在假卡上，写满可能导致整张卡无法读取，请尽量先备份到电脑。");
+    dialog->picture = Dialog::Picture::CardCheck;
+    dialog->choices.push_back({"开始", [this, free, total] { startCardCheck(free, total); }});
     dialog->choices.push_back({"暂不", nullptr});
     dialog->cancelChoice = 1;
     _dialog = std::move(dialog);
@@ -1459,9 +1731,20 @@ void App::askToStop() {
         left = _jobCount - _jobIndex;
     }
     auto dialog = std::make_unique<Dialog>();
+    if (_jobKind == JobKind::CardCheck) {
+        dialog->title = "停止？";
+        dialog->paragraphs = {"正在处理的游戏保持原样，已完成的游戏也维持现状。"};
+        dialog->choices.push_back({"继续", nullptr});
+        dialog->choices.push_back({"立即停止", [this] { _sink->stop = true; }});
+        dialog->cancelChoice = 0;
+        _dialog = std::move(dialog);
+        _dirty = true;
+        return;
+    }
     dialog->title = "停止？";
     dialog->paragraphs = {"正在处理的游戏保持原样，已完成的游戏也维持现状。"};
     dialog->choices.push_back({"继续", nullptr});
+
     if (left > 0 && !_stopAfterGame)
         dialog->choices.push_back({"完成本游戏后", [this] { _stopAfterGame = true; }});
     dialog->choices.push_back({"立即停止", [this] { _sink->stop = true; }});
@@ -1547,6 +1830,44 @@ void App::askToRemove(bool allTicked) {
     _dirty = true;
 }
 
+void App::askToRename(bool allTicked) {
+    std::vector<std::string> keys;
+    {
+        sys::Lock lock(_mutex);
+        auto rows = visibleRowsLocked(_tab);
+        int index = _focus[_tab];
+        for (int i = 0; i < (int)rows.size(); i++) {
+            if (allTicked ? rows[(size_t)i]->ticked && rows[(size_t)i]->blocked.empty() : i == index)
+                keys.push_back(rows[(size_t)i]->key);
+        }
+    }
+    // Only those it renames, so what came of it lists just them, and the first as an example of what it does.
+    std::vector<std::string> renaming;
+    std::vector<std::pair<std::string, std::string>> plan;
+    for (auto& key : keys) {
+        auto one = renamePlan({key});
+        if (!one.empty()) {
+            renaming.push_back(key);
+            plan.push_back(one[0]);
+        }
+    }
+    if (plan.empty())
+        return;
+    bool one = plan.size() == 1;
+    auto dialog = std::make_unique<Dialog>();
+    dialog->title = one ? std::string("重命名此文件？") : format("重命名 %d 个文件？", (int)plan.size());
+    dialog->paragraphs.push_back(fileNameOf(plan[0].first));
+    dialog->paragraphs.push_back("\xE2\x86\x92 " + fileNameOf(plan[0].second));
+    dialog->choices.push_back({one ? "保留原名" : "保留原名", nullptr});
+    dialog->choices.push_back({"Rename", [this, renaming] {
+        doWhenFree([this, renaming] { beginJob(JobKind::Renaming, renaming, [this, renaming] { rename(renaming); }); });
+    }});
+    dialog->cancelChoice = 0;
+    dialog->focus = 0;
+    _dialog = std::move(dialog);
+    _dirty = true;
+}
+
 /// The copies an older version left saying they need their update: why they don't start, and that fixing them changes nothing else.
 void App::askToFixMarks() {
     std::vector<std::string> keys, names;
@@ -1577,6 +1898,7 @@ void App::askToFixMarks() {
         dialog->paragraphs.push_back(
             one ? format("此副本要求系统版本 %s，而本机为 %s，因此主机会要求系统更新并拒绝启动。"
                          "当初的安装器已让它能在本机启动，生成副本时又从游戏文件里取回了版本要求。",
+
                          versionName(asked).c_str(), console.c_str())
                 : asksSystem == (int)keys.size()
                 ? format("这些副本要求的系统版本高于本机的 %s（最高 %s），因此主机会要求系统更新并拒绝"
@@ -1584,24 +1906,27 @@ void App::askToFixMarks() {
                          "游戏文件里取回了版本要求。", console.c_str(), versionName(asked).c_str())
                 : format("其中 %d 个副本要求的系统版本高于本机的 %s（最高 %s），因此主机会要求系统更新。"
                          "当初的安装器已让它们能在本机启动，生成副本时又从游戏文件里取回了版本要求。",
+
                          asksSystem, console.c_str(), versionName(asked).c_str()));
     }
     if (marked > 0) {
         dialog->paragraphs.push_back(
             one ? std::string("1.4.3 及更早版本从「本体＋更新」游戏生成此副本时，保留了需要更新的标记。副本本身完整，但"
                               "主机只认这个标记：会要求更新并拒绝启动。")
+
                 : marked == (int)keys.size()
                 ? std::string("1.4.3 及更早版本从「本体＋更新」游戏生成这些副本时，保留了需要更新的标记。副本本身完整，但"
                               "主机只认这个标记：会要求更新并拒绝启动。")
                 : format("其中 %d 个由 1.4.3 及更早版本从「本体＋更新」游戏生成，保留了需要更新的标记：主机"
                          "会要求更新并拒绝启动。", marked));
+
     }
     if (!one)
         dialog->paragraphs.push_back(someNames(names, 6) + ".");
     dialog->paragraphs.push_back(one ? "「修复」会立即改正主机中该游戏的记录，其他内容不变。"
                                      : "「修复」会立即改正主机中每个游戏的记录，其他内容不变。");
     dialog->choices.push_back({"暂不", nullptr});
-    dialog->choices.push_back({one ? "Fix it" : "Fix them", [this, keys] {
+    dialog->choices.push_back({one ? "修复" : "全部修复", [this, keys] {
         // As with what the overview's buttons do, the list it's done on is the one behind it.
         {
             sys::Lock lock(_mutex);
@@ -1610,6 +1935,51 @@ void App::askToFixMarks() {
             _scrollShown = _scroll[_tab];
         }
         doWhenFree([this, keys] { beginJob(JobKind::Fixing, keys, [this, keys] { fixMarks(keys); }); });
+    }});
+    dialog->cancelChoice = 0;
+    dialog->focus = 1;
+    _dialog = std::move(dialog);
+    _dirty = true;
+}
+
+/// Games whose files are all still installed but which the home menu no longer lists, as after the console's own list was damaged and made
+/// afresh. Putting them back on the list is all they need.
+void App::askToBringBack() {
+    int count;
+    {
+        sys::Lock lock(_mutex);
+        count = (int)_missing.size();
+    }
+    if (count == 0)
+        return;
+    bool one = count == 1;
+    auto dialog = std::make_unique<Dialog>();
+    dialog->title = one ? std::string("主菜单中缺少游戏") : std::string("主菜单中缺少多个游戏");
+    dialog->paragraphs.push_back(one ? std::string("游戏已安装，但主菜单未显示。")
+                                     : format("已安装 %d 个游戏，但主菜单未显示。", count));
+    dialog->paragraphs.push_back(one ? "恢复后会将其连同更新和 DLC 一起重新显示在主菜单，文件保持不变。"
+                                     : "恢复后会将每个游戏连同更新和 DLC 一起重新显示在主菜单，文件保持不变。");
+    dialog->choices.push_back({"暂不", nullptr});
+    dialog->choices.push_back({one ? "恢复它" : "恢复它们", [this] {
+        doWhenFree([this] {
+            std::vector<MissingGame> games;
+            {
+                sys::Lock lock(_mutex);
+                games = _missing;
+                _results.clear();
+                _jobKeys.clear();
+                _jobCount = (int)games.size();
+                _jobIndex = 0;
+                _jobSteps.clear();
+                _jobStep = -1;
+                _jobTitle = "正在恢复游戏";
+                _jobDetail.clear();
+                _jobIcon = nullptr;
+                _jobTile = Color{};
+            }
+            _screen = Screen::Job;
+            runInBackground(JobKind::Fixing, [this, games] { bringBack(games); });
+        });
     }});
     dialog->cancelChoice = 0;
     dialog->focus = 1;
@@ -1630,8 +2000,12 @@ struct App::MenuFacts {
     /// What removing the selected game, or the ticked ones, is called here.
     std::string removeThis;
     std::string removeTicked;
+    /// Renaming the selected game's file, or the ticked games' files, would give one of them the name File names gives it.
+    bool renameThis = false, renameTicked = false;
     std::string aboutName;
     std::vector<std::string> about;
+    /// The game that's selected, which This game acts on, wherever the list moves it meanwhile.
+    std::string focusedKey;
     /// It can be opened, for its details and to look inside, which say what About this game did and more.
     bool canLook = false;
 };
@@ -1645,11 +2019,14 @@ App::MenuFacts App::menuFacts() {
     if (_settings.thorough && _settings.compress)
         facts.toAnalyze += measureKeysLocked(_tab).size();
     bool tickedFolder = false, tickedFile = false;
+    std::vector<std::string> tickedKeys;
     auto shown = visibleRowsLocked(_tab);
     for (auto* row : shown) {
         facts.rows++;
         bool isTicked = row->ticked && row->blocked.empty();
         facts.ticked += isTicked ? 1 : 0;
+        if (isTicked)
+            tickedKeys.push_back(row->key);
         facts.anyFile = facts.anyFile || row->extracted.empty();
         tickedFolder = tickedFolder || (isTicked && !row->extracted.empty());
         tickedFile = tickedFile || (isTicked && row->extracted.empty());
@@ -1666,10 +2043,14 @@ App::MenuFacts App::menuFacts() {
         else if (focused.updateOverCopy && focused.state != RowState::Done)
             facts.about.insert(facts.about.begin(), UpdateToMakePartAbout);
         facts.aboutName = focused.name;
+        facts.focusedKey = focused.key;
         facts.canLook = canLookInside(focused);
         if (focused.state != RowState::Working)
             facts.removeThis = focused.tab == TabInstalled ? (_console ? "卸载此游戏" : "") : !focused.extracted.empty() ? "删除此文件夹" : "删除此文件";
+        facts.renameThis = focused.state != RowState::Working && !renamePlanLocked({focused.key}).empty();
+
     }
+    facts.renameTicked = !renamePlanLocked(tickedKeys).empty();
     if (_tab == TabInstalled)
         facts.removeTicked = _console ? "卸载已勾选的游戏" : "";
     else
@@ -1700,7 +2081,7 @@ void App::openMenu(int page, int root) {
     switch (page) {
         case MenuSources: {
             auto source = [&](const std::string& label, bool Settings::*flag) {
-                addSetting(label, [this, flag]() -> std::string { return _settings.*flag ? "Shown" : "不显示"; }, [this, flag](int) { toggleSource(_settings.*flag); });
+                addSetting(label, [this, flag]() -> std::string { return _settings.*flag ? "显示" : "不显示"; }, [this, flag](int) { toggleSource(_settings.*flag); });
             };
             source("SD 卡", &Settings::fromSd);
             source("USB 驱动器", &Settings::fromUsb);
@@ -1739,13 +2120,19 @@ void App::openMenu(int page, int root) {
                 });
             }
             if (_tab != TabInstalled && _console)
-                add("安装此游戏", [this] { onlyTheSelected([this] { pressInstall(); }); });
+                add("安装此游戏", [this, key = facts.focusedKey] { onlyThis(key, [this] { pressInstall(); }); });
+
             if (facts.anyFile) {
-                add("解包此游戏", [this] { onlyTheSelected([this] { doWhenFree([this] { beginExtract(); }); }); });
-                add("检查此游戏是否损坏", [this] { onlyTheSelected([this] { doWhenFree([this] { beginCheck(); }); }); });
+                add("解包此游戏", [this, key = facts.focusedKey] { onlyThis(key, [this] { doWhenFree([this] { beginExtract(); }); }); });
+                add("检查此游戏是否损坏", [this, key = facts.focusedKey] { onlyThis(key, [this] { doWhenFree([this] { beginCheck(); }); }); });
+
             }
-            add("重新分析此游戏", [this] { onlyTheSelected([this] { analyzeAgain(); }); });
+            add("重新分析此游戏", [this, key = facts.focusedKey] { onlyThis(key, [this] { analyzeAgain(); }); });
             add("从列表隐藏此游戏", [this] { hideFocused(); });
+            // Only for a copy made here whose name isn't the one File names gives it.
+            if (facts.renameThis)
+                add("重命名文件", [this] { askToRename(false); });
+
             if (!facts.removeThis.empty())
                 add(facts.removeThis, [this] { askToRemove(false); });
             break;
@@ -1755,16 +2142,20 @@ void App::openMenu(int page, int root) {
                 add("检查已勾选游戏是否损坏", [this] { doWhenFree([this] { beginCheck(); }); });
             }
             add("重新分析已勾选游戏", [this] { analyzeAgain(); });
+            if (facts.renameTicked)
+                add("重命名已勾选", [this] { askToRename(true); });
+
             if (!facts.removeTicked.empty())
                 add(format("%s (%d)", facts.removeTicked.c_str(), facts.ticked), [this] { askToRemove(true); });
             break;
         case MenuInside: {
             // What Details and Look inside can do, as their buttons say, and what there's no room for along the bottom.
             bool opened = false, asBytes = false, deeper = false, saving = false;
-            std::string action;
+            std::string action, key;
             {
                 sys::Lock lock(_mutex);
                 if (_inside) {
+                    key = _inside->key;
                     opened = _inside->ready && _inside->problem.empty();
                     asBytes = _inside->asBytes;
                     deeper = _inside->folder != 0 || _inside->foundFrom >= 0;
@@ -1776,20 +2167,29 @@ void App::openMenu(int page, int root) {
                 if (opened)
                     add("查看内部", [this] { goInside(); });
                 if (!action.empty()) {
-                    add(action + "此游戏", [this] {
+                    add(action + "此游戏", [this, key] {
+
                         closeInside();
-                        onlyTheSelected([this] { pressCompress(); });
+                        onlyThis(key, [this] { pressCompress(); });
                     });
                 }
                 // Extracting and checking it, as This game has them, so a game's own page has all that can be done to it, as in every version.
                 if (facts.anyFile) {
-                    add("解包此游戏", [this] {
+                    add("解包此游戏", [this, key] {
+
                         closeInside();
-                        onlyTheSelected([this] { doWhenFree([this] { beginExtract(); }); });
+                        onlyThis(key, [this] { doWhenFree([this] { beginExtract(); }); });
                     });
-                    add("检查此游戏是否损坏", [this] {
+                    add("检查此游戏是否损坏", [this, key] {
+
                         closeInside();
-                        onlyTheSelected([this] { doWhenFree([this] { beginCheck(); }); });
+                        onlyThis(key, [this] { doWhenFree([this] { beginCheck(); }); });
+                    });
+                }
+                if (facts.renameThis) {
+                    add("重命名文件", [this] {
+                        closeInside();
+                        askToRename(false);
                     });
                 }
             } else if (opened && !saving) {
@@ -1827,6 +2227,9 @@ void App::openMenu(int page, int root) {
             break;
         case MenuHelp:
             add("报告问题", [this] { reportProblem(); });
+            if (_console)
+                add("检查 SD 卡", [this] { askToCheckCard(); });
+
             // What there is to know about this app, and getting its newest version, are here, where people look for them.
             add("检查新版本", [this] {
                 _menu.reset();
@@ -2114,6 +2517,10 @@ void App::compressionChanged() {
         }
         recallEstimateLocked(row);
     }
+    // Which of this tool's copies stay as they are depends on the level too, as their marks say, which is read again from what's known about
+    // the files, writing nothing.
+    if (_scanned[TabFiles])
+        showIndexRowsLocked(_listedPaths, true);
     judgeAllLocked();
     // What's hidden as done, or comes back, depends on it, and the list shows what's on it in order.
     sortRowsLocked();
@@ -2135,8 +2542,9 @@ void App::buildOptions() {
 
     const char* section = "值得处理的游戏";
     _options.push_back(minimumSavingOption(section));
-    add(section, "分析方式", "「完整」会在快速初览后，于程序运行期间逐个通读游戏（优先处理可能改变结论的游戏），得出精确数值并勾选值得处理的游戏；会为你启动的任务让路，且只写入分析结果。「快速」只看初览，无法确认的游戏保持未勾选。",
+    add(section, "分析方式", "快速预览每个游戏，或完整读取全部数据以得出精确数值并自动勾选值得处理的游戏。",
         [this] { return _settings.thorough ? std::string("完整") : std::string("快速"); }, [this](int) {
+
             _settings.thorough = !_settings.thorough;
             saveSettings();
             // Back to quick, measuring that was going on by itself stops, even beside a list being looked through, which picks up again, and
@@ -2176,6 +2584,26 @@ void App::buildOptions() {
             saveSettings();
             // Which copy of a game is used, and what's left to do with it, depend on it.
             sys::Lock lock(_mutex);
+            // Turned off, as its row says to, a game a damaged DLC stopped is to do again, with the tick that took away, as on the PC. So is one
+            // off the list for now, as on a USB drive that's out, for when it's back. Turning it on doesn't mend the DLC, so nothing is tried
+            // again then, which would only write the game for nothing.
+            if (!_settings.dlcInGameFile) {
+                for (auto& row : _rows) {
+                    if (row.stoppedByItsDlc()) {
+                        row.state = RowState::Ready;
+                        row.message.clear();
+                    }
+                    // With the setting off, no damaged DLC stops a game's file, so every mark goes and gives its tick back, even after a retry
+                    // that was stopped or failed for a reason that passes. A game that can't be used for another reason stays unticked.
+                    bool usable = (row.blocked.empty() || passingBlock(row.blocked)) && !(row.state == RowState::Failed && cantBeUsed(row.message));
+                    row.ticked = row.ticked || (row.lostTick && usable);
+                    row.lostTick = false;
+                }
+                for (auto& held : _heldTicks) {
+                    held.second.ticked = held.second.ticked || held.second.lostTick;
+                    held.second.lostTick = false;
+                }
+            }
             if (_scanned[TabFiles])
                 showIndexRowsLocked(_listedPaths, true);
         });
@@ -2196,7 +2624,36 @@ void App::buildOptions() {
         });
     }, true);
 
+    // Each part of a game's file name, with what a name is like as they're ticked now, which changes as one is. The example is the one 1.6.0
+    // shows, with its real values, as on the PC.
     section = "本程序";
+    std::string example = fileNameForGame("DAVE THE DIVER", 0x010097F018538000ULL, 3080192, 6, true,
+                                          NameParts{_settings.nameId, _settings.nameVersion, _settings.nameDlc, _settings.nameLz4, _settings.nameReadable}, "1.0.6.1267");
+    std::string nameHelp = "新建和重命名的文件名中是否包含此项。\n例如：" + example;
+    std::string versionHelp = "可读＝游戏显示的版本号；数字＝主机识别的版本号，供从文件名读取的工具使用。\n例如：" + example;
+    auto namePart = [this](bool& setting) {
+        return [this, &setting](int) {
+            setting = !setting;
+            saveSettings();
+            _rebuildOptions = true;
+        };
+    };
+    add(section, "标题 ID", nameHelp.c_str(), onOff(_settings.nameId), namePart(_settings.nameId));
+    add(section, "版本号", versionHelp.c_str(), [this] { return std::string(!_settings.nameVersion ? "关闭" : _settings.nameReadable ? "可读" : "数字"); },
+        [this](int direction) {
+            // Readable, Number and Off, in turn either way, as the PC's choice goes.
+            int at = !_settings.nameVersion ? 2 : _settings.nameReadable ? 0 : 1;
+            at = (at + (direction < 0 ? 2 : 1)) % 3;
+            _settings.nameVersion = at != 2;
+            _settings.nameReadable = at == 0;
+            saveSettings();
+            _rebuildOptions = true;
+        });
+    add(section, "DLC 数量", nameHelp.c_str(), onOff(_settings.nameDlc), namePart(_settings.nameDlc));
+    add(section, "[LZ4]", nameHelp.c_str(), onOff(_settings.nameLz4), namePart(_settings.nameLz4));
+
+    section = "本程序";
+
     _options.push_back(autoUpdateOption(section));
     _options.push_back(sendProblemsOption(section));
     add(section, "记录日志", "把程序运行过程写入 SD 卡上的文件，出问题时可查看或发送；会略微增加写卡量。", onOff(_settings.writeLog), [this](int) {
@@ -2226,7 +2683,8 @@ void App::buildOptions() {
     add(section, "关于", "版本号、密钥来源和日志位置。", [] { return std::string(); }, [this](int) { showAbout(); }, true);
 
     // What most people will never need to change is out of the way until it's asked for.
-    static const char* const Rarely[] = {"记录日志", "隐藏 1 MB 以下的游戏", "压缩", "压缩级别", "游戏与 DLC 打包在同一文件", "文件安装完成后", "提升处理器频率", "保持程序为最新版本", "发送问题报告", "检查新版本", "欢迎界面", "关于"};
+    static const char* const Rarely[] = {"记录日志", "隐藏 1 MB 以下的游戏", "压缩", "压缩级别", "标题 ID", "版本号", "游戏与 DLC 打包在同一文件", "[LZ4]", "文件安装完成后", "提升处理器频率", "保持程序为最新版本", "发送问题报告", "检查新版本", "欢迎界面", "关于"};
+
     if (!_settings.moreSettings) {
         _options.erase(std::remove_if(_options.begin(), _options.end(), [](const OptionItem& item) {
             return std::any_of(std::begin(Rarely), std::end(Rarely), [&](const char* label) { return item.label == label; });

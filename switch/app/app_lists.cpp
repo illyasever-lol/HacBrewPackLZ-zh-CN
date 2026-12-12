@@ -194,6 +194,7 @@ std::shared_ptr<Image> App::listIconFrom(const Bytes& jpeg) {
 
 /// A row as it now is takes the place of the one before it, keeping what's been done to it. It's locked by whoever calls this.
 void App::bringIn(Row row, std::map<std::string, Row>* previous) {
+    bool carried = false, heldToDo = false;
     if (previous) {
         auto before = previous->find(row.key);
         if (before != previous->end()) {
@@ -202,9 +203,32 @@ void App::bringIn(Row row, std::map<std::string, Row>* previous) {
             row.bigIcon = before->second.bigIcon;
             row.ticked = before->second.ticked;
             row.byHand = before->second.byHand;
+            row.yours = before->second.yours;
+            row.yoursAfterLook = before->second.yoursAfterLook;
+            row.heldToDo = heldToDo = before->second.heldToDo;
+            row.lostTick = before->second.lostTick;
             row.state = before->second.state;
             row.message = before->second.message;
             row.freed = before->second.freed;
+            carried = true;
+        }
+    }
+    if (!carried) {
+        // The same game back under another key, or after a moment off the list, has the tick the person gave it.
+        auto held = _heldTicks.find(gameOf(row));
+        if (held != _heldTicks.end()) {
+            row.ticked = held->second.ticked;
+            row.byHand = held->second.byHand;
+            row.yours = held->second.yours;
+            row.yoursAfterLook = held->second.yoursAfterLook;
+            row.heldToDo = heldToDo = held->second.heldToDo;
+            row.lostTick = held->second.lostTick;
+            _heldTicks.erase(held);
+            carried = true;
+        } else if (_listYours[row.tab]) {
+            // Coming onto a list that's the person's, it comes unticked, and the list holds it so until it's ticked by hand or Worth it only.
+            row.ticked = false;
+            row.yours = true;
         }
     }
     if (_hidden.count(row.key))
@@ -212,8 +236,15 @@ void App::bringIn(Row row, std::map<std::string, Row>* previous) {
     bool recalled = recallEstimateLocked(row);
     if (recalled)
         _sortedByGain[row.tab] = true;
-    else if (!row.blocked.empty() || (row.state == RowState::Failed && !row.byHand))
+    else if ((!row.blocked.empty() && !(row.chosen() && passingBlock(row.blocked))) || (row.state == RowState::Failed && (!row.chosen() || cantBeUsed(row.message)))) {
+        // A damaged DLC remembered to stop its game's file takes the tick again, which turning Game and DLC in one file off gives back. While
+        // the ticks are lent for doing just one game, it's the tick the game had on the list.
+        if (row.stoppedByItsDlc()) {
+            auto lent = _savedTicks.find(row.key);
+            row.lostTick = row.lostTick || (lent != _savedTicks.end() ? lent->second.first : row.ticked);
+        }
         row.ticked = false;
+    }
     _listChanged = _listChanged || row.tab == TabInstalled;
     _rows.push_back(std::move(row));
     // A compressed file is known to be one without being analyzed, and is judged on that, as it's on the list with how its game is
@@ -221,8 +252,22 @@ void App::bringIn(Row row, std::map<std::string, Row>* previous) {
     Row& added = _rows.back();
     if (recalled || added.hasEstimate)
         judgeLocked(added, convertOptions());
+    // Held in To do as it was, rather than as a row judged afresh would be.
+    if (carried)
+        added.heldToDo = added.heldToDo && heldToDo;
     if (added.tab == TabInstalled)
         judgeFilesOfLocked(added.application);
+}
+
+std::string App::gameOf(const Row& row) {
+    return format("%d %016llx %d", row.tab, (unsigned long long)row.application, row.overInstalled ? 1 : !row.extracted.empty() ? 2 : 0);
+}
+
+void App::keepTickLocked(const Row& row) {
+    // The tick a damaged DLC took goes with it as it is: the mark goes when the failure does (analyzeAgain, a job done), and reading the list
+    // again holds every game for a moment.
+    if (row.chosen() || row.yoursAfterLook)
+        _heldTicks[gameOf(row)] = HeldTick{row.ticked, row.byHand, row.yours, row.yoursAfterLook, row.heldToDo, row.lostTick};
 }
 
 // -------------------------------------------------------------------------------------------------------------------
@@ -339,6 +384,22 @@ void App::scanInstalled() {
 
     auto list = _console->listApplications();
     updateFreeSpace();
+    // Games the home menu's list has lost, as when it was damaged and made afresh, are looked for once, after a swap the last job left half
+    // done is finished: that game gets its own list back then, from the journal.
+    if (_journalChecked && !_missingLooked) {
+        try {
+            auto missing = missingFromHomeMenu(*_console);
+            if (missing.size() == 1)
+                logLine(format("%016llx is installed but isn't on the home menu", (unsigned long long)missing[0].applicationId));
+            else if (!missing.empty())
+                logLine(format("%d installed games aren't on the home menu", (int)missing.size()));
+            sys::Lock lock(_mutex);
+            _missing = std::move(missing);
+        } catch (const ToolError& e) {
+            logLine(std::string("Couldn't look for installed games missing from the home menu: ") + e.what());
+        }
+        _missingLooked = true;
+    }
     std::set<std::string> present;
     for (u64 id : list)
         present.insert(format("%016llx", (unsigned long long)id));
@@ -349,8 +410,10 @@ void App::scanInstalled() {
         size_t before = _rows.size();
         std::set<u64> gone;
         for (auto& r : _rows) {
-            if (r.tab == TabInstalled && !present.count(r.key))
+            if (r.tab == TabInstalled && !present.count(r.key)) {
                 gone.insert(r.application);
+                keepTickLocked(r);
+            }
         }
         _rows.erase(std::remove_if(_rows.begin(), _rows.end(), [&](const Row& r) { return r.tab == TabInstalled && !present.count(r.key); }), _rows.end());
         _listChanged = _listChanged || _rows.size() != before;
@@ -402,6 +465,7 @@ void App::scanInstalled() {
         if (game.totalBytes() == 0) {
             if (known) {
                 u64 application = known->application;
+                keepTickLocked(*known);
                 _rows.erase(_rows.begin() + (known - _rows.data()));
                 _listChanged = true;
                 installedGoneLocked({application});
@@ -413,6 +477,9 @@ void App::scanInstalled() {
         if (known && known->fingerprint == fingerprintOf(game) && !known->name.empty()) {
             std::string before = known->detail;
             applyContents(*known, game);
+            // Only a game open for now keeps the tick the person gave it, as bringIn has it.
+            if (!known->blocked.empty() && !(known->chosen() && passingBlock(known->blocked)))
+                known->ticked = false;
             // What the version before worked out for it waits until now, when it's known what the game has with it.
             if (!known->hasEstimate && known->state == RowState::Ready && recallEstimateLocked(*known))
                 _sortedByGain[TabInstalled] = true;
@@ -456,12 +523,18 @@ void App::scanInstalled() {
         {
             sys::Lock lock(_mutex);
             std::map<std::string, Row> previous;
-            if (Row* known = findLocked(row.key)) {
-                previous.emplace(row.key, *known);
-                previous[row.key].icon = nullptr;
-                _rows.erase(_rows.begin() + (known - _rows.data()));
+            std::string key = row.key;
+            size_t at = _rows.size();
+            if (Row* known = findLocked(key)) {
+                previous.emplace(key, *known);
+                previous[key].icon = nullptr;
+                at = (size_t)(known - _rows.data());
+                _rows.erase(_rows.begin() + (std::ptrdiff_t)at);
             }
             bringIn(std::move(row), &previous);
+            // Back in its place, so the pointer stays on the game it was on until the list is sorted.
+            if (at + 1 < _rows.size() && _rows.back().key == key)
+                std::rotate(_rows.begin() + (std::ptrdiff_t)at, _rows.end() - 1, _rows.end());
             count = ++read;
             if (count % 16 == 0 || count == (int)toRead.size())
                 sortRowsLocked();
@@ -480,6 +553,7 @@ void App::scanInstalled() {
     sys::Lock lock(_mutex);
     if (_scanned[TabFiles])
         showIndexRowsLocked(_listedPaths, true);
+    handBackIfEmptyLocked(TabInstalled);
 }
 
 // -------------------------------------------------------------------------------------------------------------------
@@ -520,6 +594,8 @@ App::FoundGames App::lookForGames(const std::vector<std::string>& roots) {
     for (auto& root : roots) {
         if (sys::isDirectory(root) && std::find(level.begin(), level.end(), root) == level.end())
             level.push_back(root);
+        else if (sys::folderPresence(root) == sys::Presence::CantTell)
+            found.turnedDown = true;
     }
 
     int folders = 0;
@@ -599,6 +675,7 @@ App::FoundGames App::lookForGames(const std::vector<std::string>& roots) {
         }
     }
     if (!turnedDown.empty()) {
+        found.turnedDown = true;
         std::sort(turnedDown.begin(), turnedDown.end());
         std::vector<std::string> named(turnedDown.begin(), turnedDown.begin() + std::min<size_t>(turnedDown.size(), 5));
         logLine(format("Couldn't look in %d folders, as the system kept turning them down, so game files in them aren't on the list: %s", (int)turnedDown.size(),
@@ -654,7 +731,8 @@ App::IndexedFile App::readIndexEntry(const std::string& path, i64 size, bool ext
                 title.displayVersion = summary.displayVersion;
                 title.icon = listIconFrom(summary.icon);
                 title.madeHere = summary.madeHere;
-                title.originalBytes = summary.originalBytes;
+                title.mark = summary.mark;
+                title.compressed = summary.compressed;
                 title.solidBytes = summary.solidBytes;
                 entry.titles.push_back(std::move(title));
             }
@@ -711,8 +789,8 @@ bool App::fromPc(const std::string& path, IndexedFile& entry) {
             title.bytes = atoll(fields[5].c_str());
             title.holdsOnlyPart = fields[6] == "1";
             size_t iconSize = (size_t)atoll(fields[7].c_str());
-            // An earlier PC version leaves out the display version, and one before this, whether this tool made it, which then goes by
-            // the file's name as it used to.
+            // An earlier PC version leaves out the display version, and one before this, whether this tool made it, which then counts as
+            // not made here: the file is looked at like any compressed game.
             if (fields.size() >= 10) {
                 title.displayVersion = fields[8];
                 title.name = fields[9];
@@ -721,10 +799,13 @@ bool App::fromPc(const std::string& path, IndexedFile& entry) {
             }
             if (fields.size() >= 12) {
                 title.madeHere = fields[10] == "1";
-                title.originalBytes = atoll(fields[11].c_str());
+                title.mark.originalBytes = atoll(fields[11].c_str());
             } else {
-                title.madeHere = isOwnOutput(path);
+                title.madeHere = false;
             }
+            // Whether some of its game data is compressed, by anyone, which a PC from before 1.5.2 doesn't say.
+            title.compressed = fields.size() >= 13 && fields[12] == "1";
+            title.compressedKnown = fields.size() >= 13;
             // Against what's left, as a size like -1 would wrap the sum round.
             if (iconSize > answer.size() - iconAt)
                 return false;
@@ -849,18 +930,22 @@ void App::scanFiles() {
     copiesInNspFolder(roots, paths);
     sys::Lock lock(_mutex);
     showIndexRowsLocked(paths, true);
+    // Nothing found and nothing turned down, so the games have gone.
+    if (paths.empty() && !_found.turnedDown)
+        handBackIfEmptyLocked(TabFiles);
     logLine(format("%d game files and folders on this list, %d of them opened, gone over in %.2f s", (int)paths.size(), (int)toRead.size(), sys::now() - started));
     logWhatsDoneLocked();
 }
 
 /// With one folder chosen, what this made of its games where NSPs are saved, elsewhere, goes on the list too, as a copy saved beside its original
-/// would: otherwise a game compressed there would be to do again the next time this opens. Only copies of its games come, found by the names
-/// this gives them, without opening anything else: a game's has its title ID and [LZ4] in it, and DLC's is its own file's name with [LZ4] after.
+/// would: otherwise a game compressed there would be to do again the next time this opens. Only copies of its games come, found by what's in
+/// them, whatever they're called: a game file that holds a title this made, of a game on the list or a DLC of one.
 void App::copiesInNspFolder(const std::vector<std::string>& roots, std::vector<std::string>& paths) {
+    _nspFolderUnsettled = false;
     std::string folder = nspFolder();
     if (_settings.filesFolder.empty() || isWithinAny(folder, roots) || !sys::isDirectory(folder))
         return;
-    std::set<std::string> ids, names;
+    std::set<u64> games;
     {
         sys::Lock lock(_mutex);
         for (auto& path : paths) {
@@ -868,43 +953,45 @@ void App::copiesInNspFolder(const std::vector<std::string>& roots, std::vector<s
             if (found == _fileIndex.end())
                 continue;
             for (auto& title : found->second.titles) {
-                ids.insert(format("[%016llX]", (unsigned long long)title.id));
+                games.insert(title.id);
                 if (title.linked)
-                    ids.insert(format("[%016llX]", (unsigned long long)title.linked));
+                    games.insert(title.linked);
             }
-            std::string stem = fileNameOf(path);
-            stem = stem.substr(0, stem.rfind('.'));
-            if (!stem.empty())
-                names.insert(stem + (stem.back() == ']' ? "[LZ4].nsp" : " [LZ4].nsp"));
         }
     }
     std::string base = folder.back() == '/' ? folder : folder + "/";
     for (auto& entry : sys::list(folder)) {
-        if (entry.isDirectory || !FileArchive::isGameFile(entry.name) || !containsNoCase(entry.name, "[LZ4]"))
-            continue;
-        // Saved beside something of the same name, it has a number after it ("… [LZ4] (2).nsp"), or with a version before 1.5, "(repacked)".
-        std::string saved = entry.name;
-        size_t dot = saved.rfind('.'), open = dot != std::string::npos && dot > 0 && saved[dot - 1] == ')' ? saved.rfind(" (", dot) : std::string::npos;
-        if (open != std::string::npos)
-            saved = saved.substr(0, open) + saved.substr(dot);
-        bool ours = std::any_of(names.begin(), names.end(), [&](const std::string& name) { return equalsNoCase(name, entry.name) || equalsNoCase(name, saved); }) ||
-                    std::any_of(ids.begin(), ids.end(), [&](const std::string& id) { return containsNoCase(entry.name, id); });
         std::string path = base + entry.name;
-        if (!ours || std::find(paths.begin(), paths.end(), path) != paths.end())
+        if (entry.isDirectory || !FileArchive::isGameFile(entry.name) || std::find(paths.begin(), paths.end(), path) != paths.end())
             continue;
-        paths.push_back(path);
         bool known;
         {
             sys::Lock lock(_mutex);
             auto found = _fileIndex.find(path);
             known = found != _fileIndex.end() && found->second.size == entry.size && !found->second.extracted && !passingProblem(found->second.problem);
         }
-        if (known)
-            continue;
-        IndexedFile read = readIndexEntry(path, entry.size, false);
+        if (!known) {
+            IndexedFile read = readIndexEntry(path, entry.size, false);
+            sys::Lock lock(_mutex);
+            _fileIndex[path] = std::move(read);
+            _fileIndexChanged = true;
+        }
         sys::Lock lock(_mutex);
-        _fileIndex[path] = std::move(read);
-        _fileIndexChanged = true;
+        const IndexedFile& file = _fileIndex[path];
+        bool ours = std::any_of(file.titles.begin(), file.titles.end(), [&](const IndexedTitle& title) {
+            // Its mark counts as well as its compressed data: a game this had nothing to compress in has a mark and no compressed data.
+            return (title.madeHere || title.mark.originalBytes > 0) && (games.count(title.id) || (title.linked && games.count(title.linked)));
+        });
+        // A file holding only DLC of a listed game is the DLC's file of its own, whoever made it, as DLC carry no mark.
+        ours = ours || (!file.titles.empty() && std::all_of(file.titles.begin(), file.titles.end(), [&](const IndexedTitle& title) {
+                   return title.type == Cnmt::MetaAddOnContent && games.count(title.linked);
+               }));
+        // A read the card turned down tells nothing of what's in the file: it stays among the files, and until it's read no game is offered
+        // to be made, as it may be that file's copy.
+        bool unread = file.titles.empty() && passingProblem(file.problem);
+        _nspFolderUnsettled = _nspFolderUnsettled || unread;
+        if (ours || unread)
+            paths.push_back(path);
     }
 }
 
@@ -940,18 +1027,32 @@ std::vector<std::string> App::indexedPathsLocked(const std::vector<std::string>&
 /// What's known by now goes on the list in place of what was there, keeping what's been done to each.
 void App::showIndexRowsLocked(const std::vector<std::string>& paths, bool ready) {
     _listedPaths = paths;
+    // Before the rows are made again in the order they're found, which the sort would otherwise take the pointer's game from.
+    std::vector<std::string> focused = focusedKeysLocked();
     std::map<std::string, Row> previous;
     for (auto& row : _rows) {
         if (row.tab == TabFiles)
             previous.emplace(row.key, row);
     }
     std::vector<Row> rows = rowsFromIndexLocked(paths);
+    for (auto& row : rows) {
+        if (_nspFolderUnsettled && row.blocked.empty())
+            row.blocked = FileNotRead;
+    }
+    // A game that isn't on it any more keeps the tick the person gave it, for when it comes back, maybe as another copy.
+    std::set<std::string> keys;
+    for (auto& row : rows)
+        keys.insert(row.key);
+    for (auto& before : previous) {
+        if (!keys.count(before.first))
+            keepTickLocked(before.second);
+    }
     _rows.erase(std::remove_if(_rows.begin(), _rows.end(), [&](const Row& r) { return r.tab == TabFiles; }), _rows.end());
     for (auto& row : rows) {
         row.ready = ready;
         bringIn(std::move(row), &previous);
     }
-    sortRowsLocked();
+    sortRowsLocked(focused);
     _dirty = true;
 }
 
@@ -971,10 +1072,10 @@ std::vector<App::Row> App::rowsFromIndexLocked(const std::vector<std::string>& p
     }
     for (auto& path : paths) {
         auto found = _fileIndex.find(path);
-        if (found == _fileIndex.end() || found->second.extracted || !containsNoCase(path, "[LZ4]"))
+        if (found == _fileIndex.end() || found->second.extracted)
             continue;
         for (auto& title : found->second.titles) {
-            if (inFolders.count(title.id))
+            if (title.madeHere && inFolders.count(title.id))
                 madeFromFolders.insert(title.id);
         }
     }
@@ -1029,6 +1130,7 @@ std::vector<App::Row> App::rowsFromIndexLocked(const std::vector<std::string>& p
     // With Game and DLC in one file, while NSPs are saved, a file holds a game's DLC together when it has each one here, at least as new. A copy
     // of the game this tool made that doesn't is made again with them, and so are DLC without their game that aren't all in one file.
     bool together = _settings.dlcInGameFile && !installsGameFiles();
+    ConvertOptions options = convertOptions();
     for (u64 application : order) {
         std::vector<std::string> notes;
         IndexedCopy main, update;
@@ -1101,14 +1203,33 @@ std::vector<App::Row> App::rowsFromIndexLocked(const std::vector<std::string>& p
         for (auto& dlc : chosenDlcs)
             apart += *dlc.path != *main.path ? 1 : 0;
         remake = remake && apart > 0;
-        rows.push_back(rowForGame(main, update.title ? &update : nullptr, chosenDlcs, std::move(notes), compressed && !remake, hasBase && remake ? apart : 0));
+        // What this tool made stays as it is, known without reading it, when its mark says making it again gains nothing, which its DLC go with,
+        // or it's DLC one file holds together, or it's installed, which copies what's compressed across as it is. Anything else it made is
+        // analyzed, as made again it can come out smaller (staysAsItIs).
+        bool asItIs = compressed && !remake &&
+                      (installsGameFiles() || (hasBase ? main.title->mark.savesNothingAt(options) : together && !chosenDlcs.empty() && apart == 0));
+        rows.push_back(rowForGame(main, update.title ? &update : nullptr, chosenDlcs, std::move(notes), asItIs, hasBase && remake ? apart : 0));
         rows.back().dlcNotInFile = remake;
+        auto compressedCopy = [](const IndexedCopy& copy) { return copy.title && (copy.title->compressed || copy.title->madeHere); };
+        rows.back().compressedPart = compressedCopy(main) || compressedCopy(update) || std::any_of(chosenDlcs.begin(), chosenDlcs.end(), compressedCopy);
+        auto notKnown = [](const IndexedCopy& copy) { return copy.title && !copy.title->compressedKnown; };
+        rows.back().compressionNotKnown = notKnown(main) || notKnown(update) || std::any_of(chosenDlcs.begin(), chosenDlcs.end(), notKnown);
+        // What its developer or another tool compressed, its headers say, isn't ticked by itself, before it's analyzed too. Installed, it's
+        // copied across as it is.
+        if (!asItIs && !installsGameFiles()) {
+            auto theirs = [](const IndexedCopy& copy) { return copy.title && copy.title->compressed && !copy.title->madeHere; };
+            rows.back().byMakers = theirs(main) || theirs(update) || std::any_of(chosenDlcs.begin(), chosenDlcs.end(), theirs);
+            if (rows.back().byMakers)
+                rows.back().ticked = false;
+        }
         // With it off, while NSPs are saved, a DLC with no file of its own beside this tool's copy of its game gets one.
         if (!_settings.dlcInGameFile && !installsGameFiles() && hasBase && main.title->madeHere && !update.title) {
             for (auto& dlc : chosenDlcs) {
                 if (withoutFile.count(dlc.title->id))
                     rows.back().dlcWithoutFile.push_back(dlc.title->id);
             }
+            if (!rows.back().dlcWithoutFile.empty())
+                rows.back().keptBytes = main.title->bytes;
         }
         // Made again or not, what this tool made only grows repacked with compression off.
         rows.back().compressedFile = compressed;
@@ -1253,11 +1374,17 @@ bool App::chooseCopy(const std::vector<IndexedCopy>& all, const std::vector<Inde
         }
         madeFrom = std::max(main.title->version, update.title ? update.title->version : 0u);
     }
+    // A copy made again sits beside the one it was made from, so of copies as new, the one the newest version of this tool made goes first, then
+    // the one made at the highest level, as on the PC.
     std::stable_sort(compressed.begin(), compressed.end(), [&](const IndexedCopy& a, const IndexedCopy& b) {
         if (a.title->version != b.title->version)
             return a.title->version > b.title->version;
         if (holds(a) != holds(b))
             return holds(a);
+        if (int newer = CopyMark::compareVersions(a.title->mark.madeBy.empty() ? "0" : a.title->mark.madeBy, b.title->mark.madeBy.empty() ? "0" : b.title->mark.madeBy))
+            return newer > 0;
+        if (a.title->mark.level != b.title->mark.level)
+            return a.title->mark.level > b.title->mark.level;
         return placeRank(*a.path) < placeRank(*b.path);
     });
     // A copy without a DLC that has no file of its own gives way to its original, which can put it in the new file. One whose DLC all have a
@@ -1353,17 +1480,18 @@ App::Row App::rowForGame(const IndexedCopy& main, const IndexedCopy* update, con
     row.icon = update && update->title->icon ? update->title->icon : title.icon;
     if (title.holdsOnlyPart && !update)
         row.blocked = "这只包含游戏的一部分，其余内容在更新补丁里";
-    // What this tool made, as new as what it was made from, is compressed, which its headers said when it was first come across. All that's
-    // left is installing it, if game files get installed. A copy made since 1.5 says what the game came to before, so what's smaller about
-    // it. With compression off, it's analyzed like anything else, to say how big it gets.
+    // What this tool made, as new as what it was made from, and left as it is, is compressed, which its headers and its mark said when it was
+    // first come across. All that's left is installing it, if game files get installed. A copy made since 1.5 says what the game came to
+    // before, so what's smaller about it. With compression off, it's analyzed like anything else, to say how big it gets.
+
     row.compressedFile = compressed;
     if (compressed && _settings.compress) {
         row.hasEstimate = true;
         row.estimate.inputBytes = row.estimate.outputBytes = bytes;
         row.estimate.alreadyCompressed = true;
-        i64 freed = title.originalBytes > 0 ? title.originalBytes - title.bytes : 0;
+        i64 freed = title.mark.originalBytes > 0 ? title.mark.originalBytes - title.bytes : 0;
         for (auto& dlc : dlcs)
-            freed += dlc.title->originalBytes > 0 ? dlc.title->originalBytes - dlc.title->bytes : 0;
+            freed += dlc.title->mark.originalBytes > 0 ? dlc.title->mark.originalBytes - dlc.title->bytes : 0;
         row.estimate.freedBytes = std::max<i64>(freed, 0);
         row.ticked = installsGameFiles();
     }
@@ -1478,6 +1606,9 @@ ExtractedGame App::openExtracted(const std::string& path) {
 // What's worth it, what's done, and the order
 
 void App::judgeLocked(Row& row, const ConvertOptions& options) {
+    // What would put it under Done (isDoneLocked): settled as not worth it, or this tool's copy that's no longer sure to be worth making again.
+    auto settled = [&] { return row.hasEstimate && ((!row.belowMinimum.empty() && !row.notSure) || (row.ownCopyAgain() && row.notSure)); };
+    bool settledBefore = settled();
     row.belowMinimum.clear();
     row.underMinimum = false;
     row.notSure = false;
@@ -1489,8 +1620,8 @@ void App::judgeLocked(Row& row, const ConvertOptions& options) {
         // It won't start as it is, which matters more than whatever making its update part of it saves.
     } else if (row.hasEstimate && options.compress) {
         // A compressed game file can still be installed, which is all that's left to do with it.
-        // One its developer compressed (byMakers) is judged as any other on what making it again here saves, and is to do when that's worth
-        // it, but it's never ticked by itself, below: its updates then need its original, which its line and the question say.
+        // One its developer or another tool compressed (byMakers) is judged as any other on what making it again here saves, and is to do when
+        // that's worth it, but it's never ticked by itself, below: its updates would then need the original game, which its line says.
         if (!row.dlcWithoutFile.empty()) {
             // A DLC with no file of its own gets one, whatever that saves.
         } else if (row.estimate.alreadyCompressed) {
@@ -1526,9 +1657,31 @@ void App::judgeLocked(Row& row, const ConvertOptions& options) {
             row.belowMinimum = "无可并入的更新补丁";
         }
     }
-    if (!row.byHand)
-        row.ticked = row.belowMinimum.empty() && !row.notSure && row.blocked.empty() && row.state != RowState::Done && row.state != RowState::Failed &&
-                     !(row.hasEstimate && row.estimate.byMakers && !row.estimate.alreadyCompressed);
+    // A tick that's the person's stays as they left it.
+    if (!row.chosen())
+        row.ticked = worthTicking(row);
+    // Ticked as the person's and found not worth it, it stays in To do, where X does it (isDoneLocked). While just one game is being done, by
+    // the tick it had before, which is put back afterwards.
+    auto saved = _savedTicks.find(row.key);
+    bool lent = saved != _savedTicks.end();
+    bool ticked = lent ? saved->second.first : row.ticked, chosen = lent ? saved->second.second || row.yours : row.chosen();
+    if (!settled() || !chosen)
+        row.heldToDo = false;
+    else if (!settledBefore && ticked)
+        row.heldToDo = true;
+    // A placeholder tick on a list that's the person's is decided by the game's first look, and held from then on: once the ticks lent to
+    // doing one game are put back.
+    if (row.yoursAfterLook && row.hasEstimate && !lent) {
+        row.yoursAfterLook = false;
+        row.yours = true;
+    }
+}
+
+/// What the app ticks by itself, as it's judged: what's settled as worth doing and still to do. Not what its developer or another tool
+/// compressed, as its updates would then need the original game.
+bool App::worthTicking(const Row& row) {
+    return row.belowMinimum.empty() && !row.notSure && row.blocked.empty() && row.state != RowState::Done && row.state != RowState::Failed && !row.byMakers &&
+           !(row.hasEstimate && row.estimate.byMakers && !row.estimate.alreadyCompressed);
 }
 
 /// Whether a game file is done, and so ticked, depends on how its game is installed, which can change after it's been judged: once the
@@ -1563,17 +1716,24 @@ void App::judgeAllLocked() {
     _dirty = true;
 }
 
-void App::sortRowsLocked() {
-    // Whatever has the focus stays under the eye, unless it was at the top, which is where the best one now is.
-    std::string focused[TabCount];
+/// Whatever has the focus, by the list as it's shown, to stay under the eye, unless it was at the top of a list the app still ticks, which is
+/// where the best one is after a sort. On a list whose ticks are the person's, it stays on that game at the top too, as they may be about to
+/// press A on it.
+std::vector<std::string> App::focusedKeysLocked() {
+    std::vector<std::string> focused(TabCount);
     int seen[TabCount] = {};
     for (auto& row : _rows) {
         if (leftOffListLocked(row))
             continue;
-        if (seen[row.tab]++ == _focus[row.tab] && _focus[row.tab] > 0)
-            focused[row.tab] = row.key;
+        if (seen[row.tab]++ == _focus[row.tab] && (_focus[row.tab] > 0 || _listYours[row.tab]))
+            focused[(size_t)row.tab] = row.key;
     }
+    return focused;
+}
 
+void App::sortRowsLocked() { sortRowsLocked(focusedKeysLocked()); }
+
+void App::sortRowsLocked(const std::vector<std::string>& focused) {
     // A game being worked out again keeps its place until it has a new answer (Analyze again), and only until then.
     for (auto& row : _rows) {
         if (row.hasEstimate)
@@ -1604,11 +1764,11 @@ void App::sortRowsLocked() {
         return lessNoCase(a.name, b.name);
     });
 
-    seen[0] = seen[1] = seen[2] = 0;
+    int seen[TabCount] = {};
     for (auto& row : _rows) {
         if (leftOffListLocked(row))
             continue;
-        if (row.key == focused[row.tab])
+        if (row.key == focused[(size_t)row.tab])
             _focus[row.tab] = seen[row.tab];
         seen[row.tab]++;
     }
@@ -1649,13 +1809,13 @@ bool App::isDoneLocked(const Row& row) const {
         return repackGainsNothingLocked(row);
     if (row.tab == TabFiles && installsGameFiles())
         return installedCompressedLocked(row);
-    // Settled, saying why: measured not worth it, nothing to gain, or compressed already, by this version, an older one or its developer, and
-    // not worth compressing again. To do keeps what's worth doing and what isn't known yet. A copy an older version made is done as it was,
-    // saying what it freed, until compressing it again is sure to be worth it, from its first look or once it's measured: then it's to do,
-    // and ticked.
-    if (row.state == RowState::Ready && row.hasEstimate && !row.belowMinimum.empty() && !row.notSure)
+    // Settled, saying why: measured not worth it, nothing to gain, or compressed already and not worth compressing again. To do keeps what's
+    // worth doing and what isn't known yet. This tool's copy, made by an older version or at other settings, is done as it was, saying what it
+    // freed, until compressing it again is sure to be worth it, from its first look or once it's measured: then it's to do, and ticked. One
+    // ticked as the person's that's found not worth it stays to do (Row::heldToDo).
+    if (row.state == RowState::Ready && row.hasEstimate && !row.belowMinimum.empty() && !row.notSure && !row.heldToDo)
         return true;
-    if (row.state == RowState::Ready && row.hasEstimate && row.estimate.olderCopy && row.notSure)
+    if (row.state == RowState::Ready && row.ownCopyAgain() && row.notSure && !row.heldToDo)
         return true;
     return isCompressed(row);
 }

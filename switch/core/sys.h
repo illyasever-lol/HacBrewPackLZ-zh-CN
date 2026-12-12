@@ -86,6 +86,8 @@ bool removeTree(const std::string& path);
 bool removeDirectory(const std::string& path);
 void renameFile(const std::string& from, const std::string& to);
 i64 freeSpace(const std::string& path);
+/// The same, but -1 where there's no telling: a PC over the network, or the system not answering.
+i64 knownFreeSpace(const std::string& path);
 i64 totalSpace(const std::string& path);
 /// The largest file a folder can hold.
 i64 largestFile(const std::string& path);

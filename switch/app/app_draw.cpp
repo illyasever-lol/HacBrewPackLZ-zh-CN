@@ -132,6 +132,7 @@ void App::draw(Canvas& c) {
     _fitCut.clear();
     _crowded.clear();
     _headings.clear();
+    _listTitle.clear();
     setCutLog(&_fitCut);
     _lettersForIcons.clear();
     if (drawOverDialogBehind(c))
@@ -266,7 +267,18 @@ void App::drawToast(Canvas& c) {
     const Theme& t = _dark ? DarkTheme : LightTheme;
     constexpr float Size = 17;
     constexpr int PadX = 22, Height = 42;
-    int width = (int)_font.measure(_toast, Size) + PadX * 2;
+    // A button it names goes in as the bottom of the screen draws it, its glyph and its label on the bar's own colour, so it reads as the
+    // button and not as words.
+    constexpr float Radius = 13, LabelSize = 16, LabelGap = 8, ChipPad = 8;
+    // v39: avoid npos + length overflow (it wrapped to a small value and let substr(npos) throw).
+    bool button = _toastButton && _toast == _toastButtonWith && _toastButtonAt != std::string::npos &&
+                  _toastButtonAt <= _toast.size() && _toastLabelLength <= _toast.size() - _toastButtonAt;
+    std::string before = button ? _toast.substr(0, _toastButtonAt) : _toast;
+    std::string label = button ? _toast.substr(_toastButtonAt, _toastLabelLength) : "";
+    std::string after = button ? _toast.substr(_toastButtonAt + _toastLabelLength) : "";
+    float beforeW = _font.measure(before, Size), labelW = label.empty() ? 0 : LabelGap + _font.measure(label, LabelSize);
+    float chipW = button ? ChipPad * 2 + Radius * 2 + labelW : 0;
+    int width = (int)(beforeW + chipW + _font.measure(after, Size)) + PadX * 2;
     double shown = easeOut((_time - _toastSince) / FadeTime);
     if (_toastUntil > 0)
         shown = std::min(shown, std::max(0.0, (_toastUntil - _time) / 0.2));
@@ -276,7 +288,19 @@ void App::drawToast(Canvas& c) {
     Rect pill{(ScreenW - width) / 2, FooterY - Height - 12 + (int)((1 - shown) * 8), width, Height};
     c.shadow(pill, 14, 14, Color{0, 0, 0, (u8)(70 * shown)});
     c.fillRound(pill, Height / 2, t.raised.withAlpha(alpha));
-    c.textCenter(_font, ScreenW / 2.0f, pill.y + 27.0f, _toast, Size, t.text.withAlpha(alpha));
+    if (!button) {
+        c.textCenter(_font, ScreenW / 2.0f, pill.y + 27.0f, _toast, Size, t.text.withAlpha(alpha));
+        return;
+    }
+    float x = (float)pill.x + PadX, middle = pill.y + Height / 2.0f;
+    c.text(_font, x, pill.y + 27.0f, before, Size, t.text.withAlpha(alpha));
+    Rect chip{(int)(x + beforeW), pill.y + 4, (int)chipW, Height - 8};
+    c.fillRound(chip, chip.h / 2, t.background.withAlpha(alpha));
+    float glyph = chip.x + ChipPad + Radius;
+    drawButtonGlyph(c, glyph, middle, _toastButton, Radius, t.text.withAlpha(alpha), t.background.withAlpha(alpha));
+    if (!label.empty())
+        c.text(_font, glyph + Radius + LabelGap, middle + LabelSize * 0.36f, label, LabelSize, t.text.withAlpha(alpha));
+    c.text(_font, x + beforeW + chipW, pill.y + 27.0f, after, Size, t.text.withAlpha(alpha));
 }
 
 void App::drawButtonGlyph(Canvas& c, float cx, float cy, const char* name, float radius, Color fill, Color ink) {
@@ -372,31 +396,16 @@ void App::drawBar(Canvas& c, Rect r, double fraction, Color fill) {
     }
 }
 
-/// One green, stronger the more a game saves: brighter on the dark theme and deeper on the light one, so either way the games that save most
-/// stand out most from the track, and the order reads by lightness alone, for everyone.
-Color App::shareColor(double share) const {
-    static const Color QuietDark{39, 116, 72}, StrongDark{52, 199, 120};
-    static const Color QuietLight{132, 194, 150}, StrongLight{24, 150, 82};
-    // Most games come to between 40% and 90% of their size: a saving of 10% or less is the quietest, and one of 60% or more the strongest.
-    double saved = 1 - std::min(std::max(share, 0.0), 1.0);
-    double strength = std::min(std::max((saved - 0.10) / 0.50, 0.0), 1.0);
-    int alpha = (int)(strength * 255 + 0.5);
-    return _dark ? mixColor(QuietDark, StrongDark, alpha) : mixColor(QuietLight, StrongLight, alpha);
-}
-
-void App::drawShareBar(Canvas& c, Rect r, double share, bool faint) {
+void App::drawShareBar(Canvas& c, Rect r, double share, std::optional<Color> color) {
     const Theme& t = _dark ? DarkTheme : LightTheme;
     c.fillRound(r, r.h / 2, t.raised);
-    // What it saves is the coloured part, so the games that gain most stand out most, in green.
+    // The coloured part is what it saves, so the length says how much. The colour only says whether it's worth it, as the figure beside it does.
     double saved = 1 - std::min(std::max(share, 0.0), 1.0);
     if (saved <= 0)
         return;
-    Color color = shareColor(share);
-    if (faint)
-        color = color.withAlpha(120);
     Rect part = r;
     part.w = std::min(r.w, std::max(r.h, (int)(r.w * saved + 0.5)));
-    c.fillRound(part, r.h / 2, color);
+    c.fillRound(part, r.h / 2, color.value_or(t.accent));
 }
 
 // -------------------------------------------------------------------------------------------------------------------
@@ -630,23 +639,23 @@ App::ShownRow App::shownLocked(const Row& row) const {
         shown.second = "已压缩，尚未安装" + whichFile;
         shown.secondKind = ShownRow::Good;
     } else if (compressed) {
-        // What compressing freed, which a copy this tool made says, or that its makers compressed it. Installed, a game that says neither
-        // had nothing compressed: it's as small as it gets, as a game with all its data in its program is. A game file a version before 1.5
-        // made doesn't say what it came to before, and is only known to be compressed.
+        // What compressing freed, which a copy this tool made says. Installed, a game that doesn't say had nothing compressed: it's as small as
+        // it gets, as a game with all its data in its program is. A game file a version before 1.5 made doesn't say what it came to before, and
+        // is only known to be compressed. Who compressed it is for Details.
         i64 freed = row.hasEstimate ? row.estimate.freedBytes : 0;
         bool installed = row.tab == TabInstalled;
-        shown.second = row.hasEstimate && row.estimate.byMakers ? "发行商已自行压缩" + whichFile
-                     : freed > 0 ? format(installed ? "已压缩，释放 %s" : "已压缩，小 %s", formatSize(freed).c_str()) + whichFile
-                     : installed ? "无可压缩的游戏数据" : "已压缩" + whichFile;
+        shown.second = freed > 0 ? format(installed ? "发行商已自行压缩" : "已压缩，释放 %s", formatSize(freed).c_str()) + whichFile
+                     : installed ? "已压缩，小 %s" : "无可压缩的游戏数据" + whichFile;
+
         shown.secondKind = ShownRow::Good;
-    } else if (row.hasEstimate && row.estimate.olderCopy && isDoneLocked(row)) {
-        // Done as it was, until compressing it again is sure to be worth it: what it freed, and the columns what making it again would save.
+    
         shown.second = row.estimate.freedBytes > 0 ? format("由旧版本压缩，释放 %s", formatSize(row.estimate.freedBytes).c_str()) : "由旧版本压缩";
-        shown.secondKind = ShownRow::Good;
-    } else if (row.hasEstimate && row.estimate.byMakers && row.belowMinimum.empty() && !row.notSure && _settings.compress) {
-        // Its developer compressed it, and making it again here is worth it, which the columns say: to do, but only ever ticked by hand, as
-        // its updates then need its original. Not worth it, or not sure yet, it says so as any other game does, below.
-        shown.second = whichFile.empty() ? std::string("由开发者压缩：之后更新需要原始游戏") : "发行商已自行压缩" + whichFile;
+} else if ((row.byMakers || (row.hasEstimate && row.estimate.byMakers)) && row.belowMinimum.empty() && !row.notSure && _settings.compress) {
+        // Its developer or another tool compressed it, which its headers or its analysis say: to do when making it again here is worth it, which
+        // the columns say, but only ever ticked by hand, as its updates would then need the original game. Not worth it, or not sure yet, it
+        // says so as any other game does, below.
+        shown.second = UpdatesNeedOriginal + whichFile;
+
         shown.secondKind = ShownRow::Warn;
     } else if (!row.belowMinimum.empty() && !(row.dlcNotInFile && row.titleId == row.application)) {
         // A game whose DLC isn't in its file keeps its details, which say so. Its Saved column says what that saves.
@@ -655,9 +664,12 @@ App::ShownRow App::shownLocked(const Row& row) const {
     } else if (row.notSure) {
         // It may save more than a first look can say. Thorough, it's read in full by itself in turn. Quick, it stays as it is unless it's ticked.
         shown.second = std::string(_settings.thorough ? "可能更省：将依次测量" : "可能更省：完整分析将测量它") + whichFile;
-    } else if (row.hasEstimate && row.estimate.olderCopy) {
-        // Made by a version from before repeats were stored once: what it freed then, and the columns say what making it again saves.
+    
         shown.second = row.estimate.freedBytes > 0 ? format("由旧版本压缩，释放 %s", formatSize(row.estimate.freedBytes).c_str()) : "由旧版本压缩";
+} else if (row.ownCopyAgain()) {
+        // This tool's copy, made by an older version or at other settings, worth making again: the columns say what that saves.
+        shown.second = SmallerAgain + whichFile;
+
     } else if (row.hasEstimate && row.estimate.packedBytes > 0 && row.estimate.inputBytes != row.estimate.packedBytes) {
         // Being installed, an NSZ is compared with what it takes installed as it is, which its Now says, so this says what the file is.
         shown.second = format("%s 文件，%s 按原样安装", formatSize(row.estimate.packedBytes).c_str(), formatSize(row.estimate.inputBytes).c_str()) + whichFile;
@@ -689,7 +701,7 @@ App::ShownRow App::shownLocked(const Row& row) const {
     } else if (row.hasEstimate) {
         // What it's sure to save, and what it comes to with that, so the two add up. One that would come out larger says by how much, below
         // zero and in red, when that's a fact about it (sureToGrow).
-        bool grows = row.estimate.sureToGrow(_settings.compress) && !row.estimate.olderCopy && !row.estimate.byMakers;
+        bool grows = row.estimate.sureToGrow(_settings.compress) && !row.estimate.wasCompressed;
         // Whatever it's sure to save is said, however little: the minimum saving is what says whether that's worth it.
         if (row.estimate.sureSavedBytes() > 0 || grows) {
             shown.after = formatSize(row.estimate.mostBytes());
@@ -726,23 +738,15 @@ App::ShownRow App::shownLocked(const Row& row) const {
 /// the Saved column, called Freed there, has what compressing it freed.
 App::ShownRow App::shownInViewLocked(const Row& row) const {
     ShownRow shown = shownLocked(row);
-    if (_view[row.tab] != View::Done || row.state == RowState::Working || shown.status == "Ready to install")
+    if (_view[row.tab] != View::Done || row.state == RowState::Working || shown.status == "可安装")
         return shown;
     bool compressed = isCompressed(row);
     bool apart = !row.blocked.empty() || row.state == RowState::Failed || row.updateOverCopy;
-    bool byMakers = compressed && row.hasEstimate && row.estimate.byMakers;
-    bool older = row.hasEstimate && row.estimate.olderCopy;
+    bool older = row.ownCopyAgain();
     if (!apart) {
-        if (byMakers) {
-            shown.second = "发行商已自行压缩" + shown.whichFile;
-            shown.secondKind = ShownRow::Good;
-        } else if (older) {
-            shown.second = "由旧版本压缩" + shown.whichFile;
-            shown.secondKind = ShownRow::Good;
-        } else {
-            shown.second = row.detail;
-            shown.secondKind = ShownRow::Plain;
-        }
+        shown.second = row.detail;
+        shown.secondKind = ShownRow::Plain;
+
     }
     i64 freed = std::max<i64>(row.freed, row.hasEstimate ? row.estimate.freedBytes : 0);
     shown.share.clear();
@@ -775,7 +779,7 @@ void App::drawRow(Canvas& c, const Row& row, int y) {
     c.textFit(_font, TextX, mid + 18, shown.second, 14.5f, TextW, kinds[shown.secondKind]);
 
     float number = mid + 6;
-    bool onDone = _view[row.tab] == View::Done && row.state != RowState::Working && shown.status != "Ready to install";
+    bool onDone = _view[row.tab] == View::Done && row.state != RowState::Working && shown.status != "可安装";
     if (!onDone)
         c.textRight(_font, NowRight, number, shown.now, 16.5f, main);
 
@@ -789,7 +793,7 @@ void App::drawRow(Canvas& c, const Row& row, int y) {
             c.textRight(_font, AfterRight, number, shown.now, 16.5f, main);
             c.textRight(_font, SavedRight, number, formatSize(freed), 16.5f, t.accent, true);
             c.textRight(_font, BarRight, mid - 4, format("\xE2\x88\x92%.0f%%", (1 - kept) * 100), 16.5f, main);
-            drawShareBar(c, Rect{BarX, (int)(mid + 6), BarRight - BarX, 6}, kept, false);
+            drawShareBar(c, Rect{BarX, (int)(mid + 6), BarRight - BarX, 6}, kept);
         } else {
             c.textRight(_font, NowRight, number, compressed ? "未知" : shown.now, 16.5f, compressed ? t.dim : main);
             c.textRight(_font, AfterRight, number, shown.now, 16.5f, main);
@@ -800,7 +804,7 @@ void App::drawRow(Canvas& c, const Row& row, int y) {
     if (row.state == RowState::Working) {
         drawSpinner(c, AfterRight - 8.0f, y + RowH / 2.0f, 9);
         c.text(_font, AfterRight + 16.0f, number - 1, shown.status, 15, t.dim);
-    } else if (shown.status == "Ready to install") {
+    } else if (shown.status == "可安装") {
         c.textRight(_font, BarRight, number, shown.status, 16.5f, row.ticked ? t.accent : t.dim, row.ticked);
     } else if (compressed) {
         drawTick(c, BarRight - 13.0f, y + RowH / 2.0f, 13, true, true);
@@ -821,7 +825,7 @@ void App::drawRow(Canvas& c, const Row& row, int y) {
             row.barShown += (target - row.barShown) * _glideStep;
             _dirty = true;
         }
-        drawShareBar(c, Rect{BarX, (int)(mid + 6), BarRight - BarX, 6}, row.barShown, !row.ticked);
+        drawShareBar(c, Rect{BarX, (int)(mid + 6), BarRight - BarX, 6}, row.barShown, strong);
     } else if (!shown.after.empty() && !shown.nothing) {
         c.textRight(_font, AfterRight, number, shown.after, 16.5f, t.faint);
         c.textRight(_font, SavedRight, number, shown.saved, 16.5f, t.faint);
@@ -880,9 +884,13 @@ void App::drawMain(Canvas& c) {
             drawRow(c, *rows[(size_t)i], y);
             int top = std::max(y, ListTop), bottom = std::min(y + RowH, ListTop + ListH);
             if (bottom > top) {
-                _hits.push_back(Hit{Rect{0, top, ScreenW, bottom - top}, [this, i] {
-                    _focus[_tab] = i;
-                    toggleRow(i);
+                // The game drawn there, wherever it is on the list by the time the tap comes.
+                _hits.push_back(Hit{Rect{0, top, ScreenW, bottom - top}, [this, key = rows[(size_t)i]->key] {
+                    int at = shownIndexOf(key);
+                    if (at < 0)
+                        return;
+                    _focus[_tab] = at;
+                    toggleRow(at);
                 }});
             }
         }
@@ -1449,21 +1457,24 @@ void App::drawFooter(Canvas& c, const std::vector<Row*>& rows) {
             second += (second.empty() ? "" : Dot) + std::string(a.measuring ? "同时测量 " : "同时正在分析 ") + a.title;
         c.textFit(_font, Margin, Line2, second, 14.5f, Width, t.dim);
     } else if (!rows.empty()) {
-        // On Done with nothing ticked, what compressing them came to, rather than how many are ticked.
+        // On Done with nothing ticked, what compressing them came to, rather than how many are ticked. A copy that says what compressing it
+        // freed counts, even settled as nothing to gain, as on the PC.
         int compressedCount = 0;
         i64 freedAll = 0;
         if (_view[_tab] == View::Done && ticked == 0) {
             for (auto* row : rows) {
-                if (isCompressed(*row)) {
+                i64 freed = std::max<i64>(row->freed, row->hasEstimate ? row->estimate.freedBytes : 0);
+                if (isCompressed(*row) || freed > 0) {
                     compressedCount++;
-                    freedAll += std::max<i64>(row->freed, row->hasEstimate ? row->estimate.freedBytes : 0);
+                    freedAll += freed;
                 }
             }
         }
         std::string first = compressedCount > 0
-            ? format("已压缩 %d 个游戏", compressedCount) + (freedAll > 0 ? Dot + formatSize(freedAll) + "，共释放" : "")
+            ? format("已压缩 %d 个游戏", compressedCount) + (freedAll > 0 ? Dot + formatSize(freedAll) + "，已释放" : "")
             : format("已勾选 %d / %d", ticked, (int)rows.size());
         c.textFit(_font, Margin, Line1, first, 17, Width, t.text, true);
+        _listTitle = first;
         std::string second;
         Color color = t.dim;
         bool frees = _tab == TabInstalled && replacesInstalled();
@@ -1829,8 +1840,9 @@ void App::drawJob(Canvas& c) {
     const Theme& t = _dark ? DarkTheme : LightTheme;
     sys::Lock lock(_mutex);
     JobKind kind = _jobKind;
-    c.text(_font, Margin, 47, kind == JobKind::Extracting ? "Extracting" : kind == JobKind::Checking ? "Checking" : kind == JobKind::Removing ? "Removing"
-                            : kind == JobKind::Fixing ? "Fixing" : verbing(), 24, t.text, true);
+    c.text(_font, Margin, 47, kind == JobKind::Extracting ? "解包中" : kind == JobKind::Checking ? "分析中" : kind == JobKind::Removing ? "移除中"
+                            : kind == JobKind::Fixing ? "修复中" : kind == JobKind::Renaming ? "重命名中" : kind == JobKind::CardCheck ? "正在检查 SD 卡" : verbing(),
+           24, t.text, true);
     if (_jobCount > 1)
         c.textRight(_font, ScreenW - Margin, 47, format("第 %d / %d 个游戏", std::max(_jobIndex, 1), _jobCount), 17, t.dim);
     c.fill(Rect{0, TopBarH, ScreenW, 1}, t.line);
@@ -1844,7 +1856,20 @@ void App::drawJob(Canvas& c) {
     constexpr int IconBig = 128;
     int left = card.x + Pad + IconBig + 24;
     int width = card.right() - Pad - left;
-    drawTile(c, _jobIcon, _jobTile, _jobTitle, card.x + Pad, card.y + Pad, IconBig, 16);
+    if (kind == JobKind::CardCheck) {
+        // An SD card where a game's icon goes.
+        Rect sd{card.x + Pad + 22, card.y + Pad + 2, 84, 124};
+        c.fillRound(sd, 12, t.raised);
+        c.strokeRound(sd, 12, 2, t.dim);
+        constexpr int Contacts = 5, ContactW = 8, ContactStep = 13;
+        int contactsFrom = sd.x + (sd.w - ((Contacts - 1) * ContactStep + ContactW)) / 2;
+        for (int i = 0; i < Contacts; i++)
+            c.fillRound(Rect{contactsFrom + i * ContactStep, sd.y + 10, ContactW, 18}, 2, t.faint);
+        for (int i = 0; i < 4; i++)
+            c.fillRound(Rect{sd.x + 14 + i * 15, sd.y + 72, 10, 30}, 3, t.dim);
+    } else {
+        drawTile(c, _jobIcon, _jobTile, _jobTitle, card.x + Pad, card.y + Pad, IconBig, 16);
+    }
     c.textFit(_font, (float)left, card.y + 60.0f, _jobTitle, 26, (float)width, t.text, true);
     c.textFit(_font, (float)left, card.y + 88.0f, _jobDetail, 15, (float)width, t.dim);
     c.textFit(_font, (float)left, card.y + 128.0f, _jobLabel, 17, (float)width, t.text);
@@ -1854,7 +1879,7 @@ void App::drawJob(Canvas& c) {
     drawBar(c, Rect{left, card.y + 142, width, 8}, stepFraction, t.accent);
     std::string numbers;
     if (hasNumbers) {
-        numbers = format("%s of %s", formatSize(_jobDone).c_str(), formatSize(_jobTotal).c_str());
+        numbers = format("%s 共 %s", formatSize(_jobDone).c_str(), formatSize(_jobTotal).c_str());
         if (_jobRate > 0)
             numbers += format("   \xC2\xB7   %.1f MB/s", _jobRate / (1 << 20));
     }
@@ -1889,6 +1914,12 @@ void App::drawJob(Canvas& c) {
     double secondsLeft = 0;
     double overall = overallLocked(&secondsLeft);
     double elapsed = sys::now() - _jobStarted;
+    // The card check goes by its own steps: writing, then reading back as much, then deleting, which is quick.
+    if (kind == JobKind::CardCheck) {
+        double step = _jobTotal > 0 ? std::min((double)_jobDone / (double)_jobTotal, 1.0) : 0;
+        overall = _jobStep <= 0 ? step * 0.5 : _jobStep == 1 ? 0.5 + step * 0.5 : 1;
+        secondsLeft = overall > 0 ? elapsed * (1 - overall) / overall : 0;
+    }
     int statsY = card.bottom() + 54;
     if (several) {
         int y = card.bottom() + 52;
@@ -1976,12 +2007,16 @@ void App::drawJob(Canvas& c) {
     }
 
     c.fill(Rect{0, FooterY, ScreenW, 1}, t.line);
-    bool replacing = _jobSteps.size() > 2;
+    bool replacing = kind != JobKind::CardCheck && _jobSteps.size() > 2;
     c.textWrapped(_font, Margin, 686, replacing ? "新副本校验通过前会保留原文件；若中途断电，下次启动会自动修复。"
-                                    : kind == JobKind::Fixing ? "只修改主机中各游戏的记录，文件本身不变。" : "原文件不变。", 15, 880, 21, t.dim, 2);
+                                    : kind == JobKind::Fixing ? "只修改主机中各游戏的记录，文件本身不变。"
+                                    : kind == JobKind::Renaming ? "原文件不变。"
+                                    : kind == JobKind::CardCheck ? "仅写入空闲空间，结束后删除所有测试文件。"
+                                    : "原文件不变。", 15, 880, 21, t.dim, 2);
+
 
     std::vector<Hint> hints;
-    if (kind == JobKind::Removing || kind == JobKind::Fixing)
+    if (kind == JobKind::Removing || kind == JobKind::Fixing || kind == JobKind::Renaming)
         hints.clear();
     else if (stopAsked())
         hints.push_back({"B", "正在停止", [] {}, false});
@@ -2081,7 +2116,8 @@ void App::drawResults(Canvas& c) {
     Rect card{Margin, top, ScreenW - Margin * 2, FooterY - 20 - top};
     int count = (int)_results.size();
     if (count == 0) {
-        drawEmpty(c, "未做任何改动", _resultsAdvice, false);
+        drawEmpty(c, _resultsEmptyTitle, _resultsAdvice, false);
+
     } else {
         c.fillRound(card, 16, t.card);
         int done = 0, failed = 0;
@@ -2236,7 +2272,8 @@ void App::drawDialog(Canvas& c) {
             dialog.qrSize = -1;
         }
     }
-    bool qr = dialog.qrSize > 0;
+    // A drawing takes the same place beside the words as a QR code.
+    bool qr = dialog.qrSize > 0 || dialog.picture != Dialog::Picture::None;
     const int Width = qr ? 680 + QrBox + QrGap : 680;
     constexpr int Pad = 36;
     constexpr float TextSize = 17, LineH = 25, ParagraphGap = 11;
@@ -2267,7 +2304,28 @@ void App::drawDialog(Canvas& c) {
         }
         y += ParagraphGap;
     }
-    if (qr) {
+    if (dialog.picture == Dialog::Picture::CardCheck) {
+        // An SD card with games on it, and its free space with a test file's mark at every step.
+        Rect box{card.right() - Pad - QrBox, card.y + Pad + 34 + 12, QrBox, QrBox};
+        Rect sd{box.x + 30, box.y + 4, 150, 196};
+        c.fillRound(sd, 14, t.raised);
+        c.strokeRound(sd, 14, 2, t.dim);
+        // Seven contacts, as an SD card has, across the middle of its top.
+        constexpr int Contacts = 7, ContactW = 9, ContactStep = 16;
+        int contactsFrom = sd.x + (sd.w - ((Contacts - 1) * ContactStep + ContactW)) / 2;
+        for (int i = 0; i < Contacts; i++)
+            c.fillRound(Rect{contactsFrom + i * ContactStep, sd.y + 12, ContactW, 22}, 2, t.faint);
+        c.textCenter(_font, sd.x + sd.w / 2.0f, (float)sd.y + 56, "游戏", 14, t.dim, false);
+        for (int col = 0; col < 3; col++)
+            c.fillRound(Rect{sd.x + 24 + col * 36, sd.y + 64, 30, 28}, 6, t.accent);
+        Rect space{sd.x + 12, sd.y + 106, sd.w - 24, 78};
+        c.strokeRound(space, 8, 2, t.faint);
+        c.textCenter(_font, space.x + space.w / 2.0f, (float)space.y + 24, "空闲空间", 14, t.dim, false);
+        constexpr int Marks = 6, MarkW = 10, MarkStep = 19;
+        int marksFrom = space.x + (space.w - ((Marks - 1) * MarkStep + MarkW)) / 2;
+        for (int i = 0; i < Marks; i++)
+            c.fillRound(Rect{marksFrom + i * MarkStep, space.y + 38, MarkW, 26}, 3, t.dim);
+    } else if (qr) {
         Rect box{card.right() - Pad - QrBox, card.y + Pad + 34 + 12, QrBox, QrBox};
         c.fillRound(box, 10, Color{255, 255, 255, 255});
         // Four modules of white all round, as phones need.
@@ -2717,9 +2775,9 @@ void App::drawDetails(Canvas& c) {
     }
     hints.push_back({"A", "查看内部", [this] { goInside(); }, opened});
     if (!action.empty()) {
-        hints.push_back({"X", action, [this] {
+        hints.push_back({"X", action, [this, key = in.key] {
             closeInside();
-            onlyTheSelected([this] { pressCompress(); });
+            onlyThis(key, [this] { pressCompress(); });
         }});
     }
     hints.push_back({"+", "菜单", [this] { openMenu(MenuInside); }});
@@ -2965,13 +3023,13 @@ void App::drawInside(Canvas& c) {
     std::vector<Hint> hints;
     if (!in.ready) {
         c.text(_font, Margin, Line1, "正在打开 " + fitText(_font, in.name, 17, 380, true), 17, t.text, true);
-        c.text(_font, Margin, Line2, "B stops it", 14.5f, t.dim);
+        c.text(_font, Margin, Line2, "按 B 停止", 14.5f, t.dim);
         hints.push_back({"B", "停止", [this] { closeInside(); }});
     } else if (in.saving) {
         double done = in.savingBytes > 0 ? (double)in.savedBytes / in.savingBytes : 0;
         c.text(_font, Margin, Line1, in.savingFiles <= 1 ? std::string("正在保存到 SD 卡") : format("正在保存 %lld / %lld 个文件", (long long)std::min(in.savedFiles + 1, in.savingFiles), (long long)in.savingFiles), 17, t.text, true);
         drawBar(c, Rect{Margin, (int)Line2 - 10, 300, 5}, done, t.accent);
-        c.text(_font, Margin + 312, Line2 - 3, format("%s of %s", formatSize(in.savedBytes).c_str(), formatSize(in.savingBytes).c_str()), 14.5f, t.dim);
+        c.text(_font, Margin + 312, Line2 - 3, format("%s 共 %s", formatSize(in.savedBytes).c_str(), formatSize(in.savingBytes).c_str()), 14.5f, t.dim);
         hints.push_back({"B", "停止保存", [this] { _insideSaveStop = true; }});
     } else {
         if (focused >= 0) {

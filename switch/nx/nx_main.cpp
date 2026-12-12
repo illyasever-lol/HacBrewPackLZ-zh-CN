@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -21,6 +22,10 @@ using namespace hbp;
 namespace hbp {
 bool startSockets();
 void stopSockets();
+namespace sys {
+/// The SD card's own link, opened when libnx's was closed from the other end (nx_sys.cpp).
+void closeNewLink();
+}
 }
 
 namespace {
@@ -142,6 +147,8 @@ public:
             psmExit();
         if (_setsys)
             setsysExit();
+        // Last, as the app (closed before this) may have used it to the end.
+        hbp::sys::closeNewLink();
     }
 
     ConsoleApi* console() override { return _console.get(); }
@@ -317,10 +324,26 @@ public:
         return (u32)HOSVER_MAJOR(version) << 26 | (u32)HOSVER_MINOR(version) << 20 | (u32)HOSVER_MICRO(version) << 16;
     }
 
+    bool runsFromEmummc() override {
+        // Atmosphère answers config item 65007 with the kind of emuMMC it runs from, 0 for none. Anything else that answers is taken as no.
+        if (_emummc < 0) {
+            u64 type = 0;
+            int found = 0;
+            if (R_SUCCEEDED(splInitialize())) {
+                if (R_SUCCEEDED(splGetConfig((SplConfigItem)65007, &type)))
+                    found = type != 0 ? 1 : 0;
+                splExit();
+            }
+            _emummc = found;
+        }
+        return _emummc == 1;
+    }
+
     std::string aboutSystem() override {
         u64 heap = 0;
         svcGetInfo(&heap, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
-        return format("Firmware %d.%d.%d, Atmosphere %s, applet type %d, %d MB of memory, %d cores to work on, USB drives %s, from %s", HOSVER_MAJOR(hosversionGet()), HOSVER_MINOR(hosversionGet()), HOSVER_MICRO(hosversionGet()), hosversionIsAtmosphere() ? "yes" : "no", (int)appletGetAppletType(), (int)(heap >> 20), sys::workerCount(), _usb ? "available" : "不可用", _program.empty() ? "位置未知" : _program.c_str());
+        return format("固件 %d.%d.%d，Atmosphere %s，emuMMC %s，程序类型 %d，%d MB 内存，%d 个工作核心，USB 驱动器 %s，来源 %s", HOSVER_MAJOR(hosversionGet()), HOSVER_MINOR(hosversionGet()), HOSVER_MICRO(hosversionGet()), hosversionIsAtmosphere() ? "yes" : "no", runsFromEmummc() ? "yes" : "no", (int)appletGetAppletType(), (int)(heap >> 20), sys::workerCount(), _usb ? "可用" : "不可用", _program.empty() ? "位置未知" : _program.c_str());
+
     }
 
     bool isOnline() override {
@@ -372,7 +395,7 @@ public:
         CURLcode result = curl_easy_perform(curl);
         curl_easy_cleanup(curl);
         if (result != CURLE_OK)
-            throw ToolError(format("Couldn't get that from GitLab: %s", curl_easy_strerror(result)));
+            throw ToolError(format("无法从 GitLab 获取：%s", curl_easy_strerror(result)));
         return std::move(receiving.data);
     }
 
@@ -449,6 +472,8 @@ private:
     std::string _program;
     bool _usb = false;
     bool _nifm = false;
+    /// Whether it runs from emuMMC, asked the first time: -1 not asked yet.
+    std::atomic<int> _emummc{-1};
     bool _sockets = false;
     std::unique_ptr<ConsoleApi> _console;
     std::string _problem;

@@ -72,6 +72,29 @@ internal static class Nacp
     private const int DisplayVersionAt = 0x3060;
     private const int DisplayVersionSize = 0x10;
 
+    /// <summary>
+    /// v33 修订：按 delta 平移 NACP 里的归属 ID。DLC 靠 AddOnContentBaseId（本体 TID + 0x1000）
+    /// 认它的本体；换 TID 时这些字段不跟着变，Switch 就认不出 DLC 属于新本体。
+    /// 与 Load 的 titleIdOverride 写入同一组字段，但这里是相对平移。
+    /// </summary>
+    public static byte[] PatchTitleIds(byte[] nacp, long delta)
+    {
+        if (delta == 0 || nacp.Length < Size)
+            return nacp;
+        Shift(PresenceGroupId);
+        Shift(AddOnContentBaseId);
+        Shift(SaveDataOwnerId);
+        for (int i = 0; i < 8; i++)
+            Shift(LocalCommunicationId + i * 8);
+        return nacp;
+
+        void Shift(int at)
+        {
+            ulong old = BinaryPrimitives.ReadUInt64LittleEndian(nacp.AsSpan(at));
+            BinaryPrimitives.WriteUInt64LittleEndian(nacp.AsSpan(at), unchecked((ulong)((long)old + delta)));
+        }
+    }
+
     /// <summary>The version people know it by, such as 1.0.2. Empty if there's none.</summary>
     public static string DisplayVersion(byte[] nacp)
     {
@@ -260,12 +283,23 @@ internal sealed class ContentMeta
     public int RebuiltSize(int recordCount) => HeaderSize + ExtendedHeaderSize + recordCount * RecordSize + 0x20;
 
     /// <summary>A copy of this content meta with a new version and new content records.</summary>
-    public byte[] Rebuild(uint version, uint? requiredSystemVersion, IReadOnlyList<ContentRecord> records)
+    public byte[] Rebuild(uint version, uint? requiredSystemVersion, IReadOnlyList<ContentRecord> records, long titleIdDelta = 0)
     {
         int prefix = HeaderSize + ExtendedHeaderSize;
         var cnmt = new byte[RebuiltSize(records.Count)];
         var c = cnmt.AsSpan();
         Raw.AsSpan(0, prefix).CopyTo(c);
+        // v33 游戏分身：本体/DLC/更新的 TitleId 与其 LinkedId（指向本体的 ID）同步平移。
+        if (titleIdDelta != 0)
+        {
+            ulong oldTitle = BinaryPrimitives.ReadUInt64LittleEndian(c);
+            BinaryPrimitives.WriteUInt64LittleEndian(c, unchecked((ulong)((long)oldTitle + titleIdDelta)));
+            if (ExtendedHeaderSize >= 8)
+            {
+                ulong oldLinked = BinaryPrimitives.ReadUInt64LittleEndian(c[HeaderSize..]);
+                BinaryPrimitives.WriteUInt64LittleEndian(c[HeaderSize..], unchecked((ulong)((long)oldLinked + titleIdDelta)));
+            }
+        }
         BinaryPrimitives.WriteUInt32LittleEndian(c[8..], version);
         BinaryPrimitives.WriteUInt16LittleEndian(c[0x10..], (ushort)records.Count);
         BinaryPrimitives.WriteUInt16LittleEndian(c[0x12..], 0);
@@ -339,6 +373,24 @@ internal static class Cnmt
         BinaryPrimitives.WriteUInt32LittleEndian(c[0x28..], requiredSystemVersion);
 
         WriteRecords(c[0x30..], records);
+        return cnmt;
+    }
+
+    /// <summary>v34：给解包出的 DLC 文件夹重建 AddOnContent CNMT。扩展头只有 8 字节的 LinkedId（指向本体），
+    /// 内容记录从 0x28 起，类型为 Data。totalSize = 0x20 头 + 0x08 扩展 + 记录 + 0x20 哈希表。</summary>
+    public static byte[] BuildAddOn(ulong titleId, ulong linkedId, IReadOnlyList<ContentRecord> records)
+    {
+        int ext = 0x08;
+        var cnmt = new byte[0x20 + ext + records.Count * 0x38 + 0x20];
+        var c = cnmt.AsSpan();
+        BinaryPrimitives.WriteUInt64LittleEndian(c, titleId);
+        BinaryPrimitives.WriteUInt32LittleEndian(c[8..], 0); // DLC 版本从文件夹名不可得，取 0
+        c[0x0C] = MetaAddOnContent;
+        BinaryPrimitives.WriteUInt16LittleEndian(c[0x0E..], (ushort)ext);
+        BinaryPrimitives.WriteUInt16LittleEndian(c[0x10..], (ushort)records.Count);
+        // 更新标题 ID 字段（0x20）在 DLC 里是 LinkedId，指向本体。
+        BinaryPrimitives.WriteUInt64LittleEndian(c[0x20..], linkedId);
+        WriteRecords(c[(0x20 + ext)..], records);
         return cnmt;
     }
 }

@@ -29,7 +29,7 @@ internal static class Batch
         using var set = TitleSet.Load(options.Inputs, keyset, gameFolders: folderPaths, dlcInGameFile: false);
         set.Filter(options);
         var folders = GameFolders(folderPaths, options, set);
-        PrintPlan(set, folders);
+        PrintPlan(set, folders, options);
         if (set.Jobs.Count == 0 && folders.Count == 0)
         {
             Ui.Info("没有可处理的内容。");
@@ -60,6 +60,13 @@ internal static class Batch
 
         var converter = mode == BatchMode.Convert ? new TitleConverter(options, keyset) : null;
         var extractor = mode == BatchMode.Extract ? new TitleExtractor(options) : null;
+        // Said once before a game is made one with its update, as the screens say it as such a job starts. One its developer compressed is
+        // left out below, so it doesn't count.
+        if (converter is not null && set.Jobs.Any(job => job.IsBaseGame && job.Update is not null && !(options.Compress && Analyzer.ByMakers(job))))
+        {
+            Ui.Info("");
+            Ui.Info(TitleJob.LaterUpdateMayNeedOriginal);
+        }
         string? spool = options.TempDir ?? (options.NspDirSet ? options.NspDir : null);
         int failures = 0;
         int leftOut = 0;
@@ -102,6 +109,7 @@ internal static class Batch
                 if (options.MergeDlc && !job.IsBaseGame && set.Jobs.Any(j => j.IsBaseGame && j.ApplicationId == job.ApplicationId))
                     continue;
                 if (converter is not null && job.IsOwnOutput && options.Compress)
+
                 {
                     leftOut++;
                     Ui.Info("已排除：已经是压缩格式");
@@ -109,15 +117,26 @@ internal static class Batch
                         ownCopies.Add(job.ApplicationId);
                     continue;
                 }
-                // This tool's copy of its game, or a file holding DLC without their game together, isn't made again, and a DLC with nothing to
-                // compress would come out just as it went in, likely next to the same DLC in that file. Beside the copy, a DLC with no file of its
-                // own, such as one only inside a merged original, gets one, whatever it saves.
+                // Nor are the DLC in the file of a copy left as it is, or a file holding DLC without their game together, which have no mark, and
+                // a DLC with nothing to compress would come out just as it went in, likely next to the same DLC in that file. Beside the copy, a
+                // DLC with no file of its own, such as one only inside a merged original, gets one, whatever it saves.
+                // With --separatedlc, this tool's DLC copy beside its game's new file is a file of its own already, as on the lists.
                 bool needsFile = ownCopies.Contains(job.ApplicationId) && set.HasNoFileOfItsOwn(job);
-                if (converter is not null && !job.IsBaseGame && ((ownCopies.Contains(job.ApplicationId) && !needsFile) || set.DlcHeld(job.ApplicationId))
-                    && Analyzer.IsAlreadyCompressed(job, options))
+                bool besideNewFile = options.Compress && gamesMade.Contains(job.ApplicationId) && job.IsOwnOutput;
+                if (converter is not null && !job.IsBaseGame && (besideNewFile || (((ownCopies.Contains(job.ApplicationId) && !needsFile) || set.DlcHeld(job.ApplicationId))
+                    && Analyzer.AllCompressedAsItIs(job, options))))
+                {
+                    leftOut++;
+                    Ui.Warn(Analyzer.WasCompressed(job) ? "Left out: it's already compressed" : "Left out: nothing to gain: it's already as small as it gets");
+                    continue;
+                }
+                // One its developer or another tool compressed is left out, as made again its updates would then need the original game. The
+                // screens list it with what it saves, ticked only by hand.
+                if (converter is not null && options.Compress && Analyzer.ByMakers(job) && !gamesMade.Contains(job.ApplicationId))
                 {
                     leftOut++;
                     Ui.Warn($"已跳过：{SavingRule.Reason(Analyzer.Estimate(job, options), options)}");
+
                     continue;
                 }
                 if (converter is not null)
@@ -135,7 +154,8 @@ internal static class Batch
                     // What it saves on the console, which for an NSZ isn't what the file comes to. A game goes by itself, DLC without their game
                     // together.
                     List<TitleJob> judged = job.IsBaseGame ? [job] : oneFile;
-                    if (SavingRule.Applies(options) && !gamesMade.Contains(job.ApplicationId) && !remade && !needsFile
+                    // One compressed before, with nothing new to make of it, is judged whatever the minimum, as made again it can save nothing at all.
+                    if ((SavingRule.Applies(options) || Analyzer.CompressedAsItIs(job)) && !gamesMade.Contains(job.ApplicationId) && !remade && !needsFile
                         && Judge(judged, measure: false) is var estimate && !SavingRule.WorthCompressing(estimate, options))
                     {
                         // A first look can say a game is worth it, but not that it isn't. One it can't vouch for is left out, as everywhere
@@ -156,6 +176,7 @@ internal static class Batch
                         {
                             leftOut++;
                             Ui.Warn($"已跳过：{reason}");
+
                             // DLC without their game are left out together, and a game's DLC get turns of their own.
                             foreach (var other in judged.Skip(1))
                                 settled[other] = ($"已跳过：{reason}", true);
@@ -182,7 +203,9 @@ internal static class Batch
                 // don't: made on their own, they'd take the room it asked for, and a damaged one would fail again.
                 failures++;
                 string message = Failures.Describe(e);
-                Ui.Error($"失败：{message}");
+                string[] shown = Failures.DisplayLines(message);
+                for (int s = 0; s < shown.Length; s++)
+                    Ui.Error(s == 0 ? $"失败：{shown[s]}" : $"　{shown[s]}");
                 if (ProblemReports.AgreedOnCommandLine)
                     ProblemReports.JobFailed(message, sendNow: false);
                 foreach (var other in oneFile.Skip(1))
@@ -235,7 +258,9 @@ internal static class Batch
             {
                 failures++;
                 string message = Failures.Describe(e);
-                Ui.Error($"失败：{message}");
+                string[] shown = Failures.DisplayLines(message);
+                for (int s = 0; s < shown.Length; s++)
+                    Ui.Error(s == 0 ? $"失败：{shown[s]}" : $"　{shown[s]}");
                 if (ProblemReports.AgreedOnCommandLine)
                     ProblemReports.JobFailed(message, sendNow: false);
             }
@@ -278,7 +303,7 @@ internal static class Batch
             }
             catch (Exception e) when (e is ToolException or IOException or UnauthorizedAccessException)
             {
-                set.Problems.Add(new InputIssue(path, $"'{path}': {Help.WithNextStep(e.Message)}"));
+                set.Problems.Add(new InputIssue(path, $"'{path}': {Failures.Describe(e)}"));
             }
         }
         static bool Matches(GameFolder folder, List<string> patterns) => patterns.Any(p =>
@@ -311,12 +336,12 @@ internal static class Batch
         return $"{took}{attempted} 个中成功 {attempted - failures} 个{(leftOut > 0 ? $"，{leftOut} 个因收益过低跳过" : "")}。";
     }
 
-    private static void PrintPlan(TitleSet set, List<GameFolder> folders)
+    private static void PrintPlan(TitleSet set, List<GameFolder> folders, Options options)
     {
         Ui.Info($"找到 {set.Jobs.Count} 个标题{(folders.Count > 0 ? $"和 {folders.Count} 个游戏文件夹" : "")}：");
         foreach (var job in set.Jobs)
         {
-            Ui.Info($"  {job.Describe()}{(job.IsOwnOutput ? ", already compressed" : "")}");
+            Ui.Info($"  {job.Describe()}{(Analyzer.IsAlreadyCompressed(job, options) ? ", already compressed" : "")}");
             foreach (string note in job.Notes)
                 Ui.Detail($"    {note}");
         }
@@ -365,6 +390,9 @@ internal sealed class TitleConverter
     private readonly RSA? _signer;
     private readonly byte[]? _modulus;
     private readonly Keyset _keyset;
+    /// <summary>v33 游戏分身：新 TID 与原 TID 之差；0 表示不改。所有关联 ID 用同一差值平移。</summary>
+    private readonly long _cloneDelta;
+    private ulong MapId(ulong id) => _cloneDelta == 0 ? id : unchecked((ulong)((long)id + _cloneDelta));
     /// <summary>What the game being made keeps of the original, written into its control data.</summary>
     private UpdateMap? _map;
     /// <summary>What the copy being made says about itself, written into its control data too.</summary>
@@ -380,6 +408,7 @@ internal sealed class TitleConverter
     {
         _options = options;
         _keyset = keyset;
+        _cloneDelta = options.CloneTitleId != 0 ? options.CloneDelta : 0;
         int generationIndex = options.KeyGeneration - 1;
         var keyAreaKey = keyset.TryKeyAreaKeyApplication(generationIndex)
             ?? throw new ToolException($"key_area_key_application_{generationIndex:x2} (for keygeneration {options.KeyGeneration}) is not present in the keyset file");
@@ -426,7 +455,7 @@ internal sealed class TitleConverter
         if (ProblemReports.TestProblem == "job")
             throw new ToolException($"Couldn't write '{job.Main.Meta.TitleId:X16} in a folder of yours' (2002-0002), for the tests");
         List<TitleJob> titles = [job, .. (dlc ?? []).OrderBy(d => d.Main.Meta.TitleId)];
-        string path = OutputPath(job, set, VersionOf(job));
+        string path = OutputPath(job, set, VersionOf(job), titles.Count - 1);
         string directory = Path.GetDirectoryName(Path.GetFullPath(path))!;
         Directory.CreateDirectory(directory);
         RoomCheck.ForTitles(titles, _options, directory);
@@ -441,6 +470,11 @@ internal sealed class TitleConverter
             {
                 try
                 {
+                    // For the tests, a DLC found damaged as it goes into its game's file, or one the disk it's on stops giving.
+                    if (title != job && ProblemReports.TestProblem is "dlc damaged" or "dlc unreadable")
+                        throw ProblemReports.TestProblem == "dlc damaged"
+                            ? new ToolException("Its game data: hash check failed at offset 0x10000. The file is damaged, for the tests")
+                            : new IOException("The specified network name is no longer available, for the tests.");
                     WriteTitle(nsp, title);
                 }
                 catch (Exception e) when (title != job && IsDlcFailure(e))
@@ -493,7 +527,7 @@ internal sealed class TitleConverter
     {
         var primary = jobs[0];
         uint version = VersionOf(primary);
-        string path = OutputPath(primary, set, version, jobs);
+        string path = OutputPath(primary, set, version, jobs.Count(j => !j.IsBaseGame), jobs);
         string directory = Path.GetDirectoryName(Path.GetFullPath(path))!;
         Directory.CreateDirectory(directory);
         RoomCheck.ForTitles(jobs, _options, directory);
@@ -517,10 +551,10 @@ internal sealed class TitleConverter
                 var meta = job.Main.Meta;
                 // 只有本体允许被 --titleversion 覆盖；DLC 必须保留自己的版本号。
                 uint titleVersion = ReferenceEquals(job, primary) ? version : (job.Update?.Meta.Version ?? meta.Version);
-                var cnmt = meta.Rebuild(titleVersion, RequiredSystemVersion(job, compressed), records);
-                var pfs0 = Pfs0Builder.Build([(Cnmt.FileName(meta.TitleId, meta.Type), new BytesSource(cnmt))]);
+                var cnmt = meta.Rebuild(titleVersion, RequiredSystemVersion(job, compressed), records, _cloneDelta);
+                var pfs0 = Pfs0Builder.Build([(Cnmt.FileName(MapId(meta.TitleId), meta.Type), new BytesSource(cnmt))]);
                 var sections = new NcaSection?[] { NcaSections.Pfs0(pfs0, NcaSections.MetaHashBlockSize, !_options.Plaintext) };
-                nsp.WriteNca(_writer, "Meta", NcaContentType.Meta, meta.TitleId, sections, null, ".cnmt.nca", 0, Sdk(job.Main.MetaNca));
+                nsp.WriteNca(_writer, "Meta", NcaContentType.Meta, MapId(meta.TitleId), sections, null, ".cnmt.nca", 0, Sdk(job.Main.MetaNca));
             }
             nsp.Finish();
             if (_options.KeepNcaDir)
@@ -561,15 +595,16 @@ internal sealed class TitleConverter
             records.Add(new ContentRecord(WriteContent(nsp, content, ref compressed), content.Type, content.IdOffset));
 
         var meta = job.Main.Meta;
-        var cnmt = meta.Rebuild(VersionOf(job), RequiredSystemVersion(job, compressed), records);
-        var pfs0 = Pfs0Builder.Build([(Cnmt.FileName(meta.TitleId, meta.Type), new BytesSource(cnmt))]);
+        var cnmt = meta.Rebuild(VersionOf(job), RequiredSystemVersion(job, compressed), records, _cloneDelta);
+        var pfs0 = Pfs0Builder.Build([(Cnmt.FileName(MapId(meta.TitleId), meta.Type), new BytesSource(cnmt))]);
         var sections = new NcaSection?[] { NcaSections.Pfs0(pfs0, NcaSections.MetaHashBlockSize, !_options.Plaintext) };
-        nsp.WriteNca(_writer, "Meta", NcaContentType.Meta, meta.TitleId, sections, null, ".cnmt.nca", 0, Sdk(job.Main.MetaNca));
+        nsp.WriteNca(_writer, "Meta", NcaContentType.Meta, MapId(meta.TitleId), sections, null, ".cnmt.nca", 0, Sdk(job.Main.MetaNca));
     }
 
     private uint VersionOf(TitleJob job) => _options.TitleVersion ?? job.Update?.Meta.Version ?? job.Main.Meta.Version;
 
-    private string OutputPath(TitleJob job, TitleSet set, uint version, IReadOnlyList<TitleJob>? merged = null)
+/// <param name="dlcCount">How many DLC go into the file after it.</param>
+    private string OutputPath(TitleJob job, TitleSet set, uint version, int dlcCount, IReadOnlyList<TitleJob>? merged = null)
     {
         if (_options.OutputPath is { } exact)
         {
@@ -579,20 +614,32 @@ internal sealed class TitleConverter
         }
 
         string directory = _options.NspDirSet ? _options.NspDir : Path.GetDirectoryName(Path.GetFullPath(job.Main.Archive.FilePath))!;
-        string stem = job.Stem(version, set.SharesFile(job));
-        // v21：成品名只按「本次真正并入的标题」标注，不再依赖上游 SeparateDlc 全局开关。
-        // [NDLC] / [UPD] 与实际写进 NSP 的 CNMT 数一致，避免名字说有 DLC、文件里却没有。
-        if (merged is { Count: > 1 })
+string name;
+        if (job.IsBaseGame && job.TitleName is { } title)
+        {
+            name = FileNames.ForGame(title, MapId(job.Main.Meta.TitleId), version, dlcCount, _options.Compress, _options.Name, job.DisplayVersion);
+        }
+        else
+        {
+            // DLC without their game, and a game with no name, are named after their file.
+            string stem = job.Stem(version, set.SharesFile(job));
+            name = stem + (!_options.Compress ? "" : stem.EndsWith(']') ? "[LZ4]" : " [LZ4]") + ".nsp";
+            if (_cloneDelta != 0)
+                name = System.Text.RegularExpressions.Regex.Replace(name, "\\[[0-9A-Fa-f]{16}\\]",
+                    m => $"[{MapId(ulong.Parse(m.Value[1..^1], System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture)):X16}]");
+        }
+        // v21 自建整合：成品名只按本次真正并入的标题标注，与 CNMT 写入一致。
+        if (merged is { Count: > 1 } && job.IsBaseGame)
         {
             int dlcs = merged.Count(j => !j.IsBaseGame);
-            if (dlcs > 0)
-                stem += $"[{dlcs}DLC]";
+            // v31: ForGame 已按 dlcCount 标过一次；只有确无同名标记时才追加，避免 [2DLC][LZ4][2DLC]。
+            if (dlcs > 0 && !name.Contains($"[{dlcs}DLC]", StringComparison.Ordinal))
+                name = name.Replace(".nsp", $"[{dlcs}DLC].nsp");
             if (merged.Any(j => j.Update is not null) || set.HasUpdateFor(job.ApplicationId))
-                stem += "[UPD]";
+                name = name.Replace(".nsp", "[UPD].nsp");
         }
-        string suffix = !_options.Compress ? "" : stem.EndsWith(']') ? "[LZ4]" : " [LZ4]";
         // An input of this run is there already, so it's never written over.
-        return LocalNames.FreePath(Path.Combine(directory, stem + suffix + ".nsp"));
+        return LocalNames.FreePath(Path.Combine(directory, name));
     }
 
     private uint? RequiredSystemVersion(TitleJob job, bool compressed)
@@ -616,7 +663,7 @@ internal sealed class TitleConverter
             var sections = new NcaSection?[primary.Sections.Length];
             foreach (int i in order)
                 sections[i] = BuildSection(content, content.SectionAt(i)!.Value, ref signed);
-            return nsp.WriteNca(_writer, Label(content), primary.ContentType, primary.ProgramId, sections, signed ? _signer : null,
+            return nsp.WriteNca(_writer, Label(content), primary.ContentType, MapId(primary.ProgramId), sections, signed ? _signer : null,
                 ".nca", primary.ContentIndex, Sdk(primary));
         }
 
@@ -630,14 +677,15 @@ internal sealed class TitleConverter
             else
                 builder.Add(i, BuildSection(content, source, ref signed));
         }
-        return nsp.EndNca(builder, primary.ContentType, primary.ProgramId, signed ? _signer : null, primary.ContentIndex, Sdk(primary));
+        return nsp.EndNca(builder, primary.ContentType, MapId(primary.ProgramId), signed ? _signer : null, primary.ContentIndex, Sdk(primary));
     }
 
     private NcaSection BuildSection(ContentPair content, SectionSource source, ref bool signed)
     {
         var (owner, section, original) = source;
         bool encrypted = !_options.Plaintext;
-        if ((_map is not null || _mark is not null) && content.Type == Cnmt.ContentTypeControl && section.FsType == NcaFsSection.FsRomFs
+        // v33 修订：分身时即便不生成 map/mark，也要重建 Control 以平移 nacp 的 DLC 归属 ID。
+        if ((_map is not null || _mark is not null || _cloneDelta != 0) && content.Type == Cnmt.ContentTypeControl && section.FsType == NcaFsSection.FsRomFs
             && ControlWithNotes(owner, section, original, encrypted) is { } control)
             return control;
         switch (Plan(content, source, _options))
@@ -657,7 +705,7 @@ internal sealed class TitleConverter
                 foreach (var file in archive.Files)
                 {
                     files.Add(file.Name == "main.npdm" && isExefs && _modulus is not null
-                        ? (file.Name, new BytesSource(Npdm.Patch(archive.ReadAll(file), $"{owner.Name} main.npdm", 0, _modulus, out _)))
+                        ? (file.Name, new BytesSource(Npdm.Patch(archive.ReadAll(file), $"{owner.Name} main.npdm", MapId(content.Primary.ProgramId), _modulus, out _)))
                         : (file.Name, archive.Open(file)));
                 }
                 return NcaSections.Pfs0(Pfs0Builder.Build(files), archive.HashBlockSize, encrypted);
@@ -673,6 +721,19 @@ internal sealed class TitleConverter
         var image = owner.OpenRomFsImage(section, original);
         var archive = RomFsArchive.Open(image, $"{owner.Name} section {section.Index}");
         var files = ControlFiles(archive, image, _map, _mark);
+        // v33 修订：换 TID 时平移 nacp 的归属 ID，让 DLC 认新本体。
+        if (_cloneDelta != 0)
+        {
+            int at = files.FindIndex(f => f.path == "control.nacp");
+            if (at >= 0 && files[at].data is SubSource)
+            {
+                var entry = archive.Files.First(f => f.Path == "control.nacp");
+                byte[] nacpBytes = new byte[entry.Size];
+                archive.Image.Read(entry.Offset, nacpBytes, 0, nacpBytes.Length);
+                byte[] patched = Nacp.PatchTitleIds(nacpBytes, _cloneDelta);
+                files[at] = (files[at].path, (DataSource)new BytesSource(patched));
+            }
+        }
         return NcaSections.RomFs(RomFsBuilder.BuildFrom(files, archive.Directories), encrypted, null);
     }
 

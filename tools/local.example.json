@@ -29,6 +29,10 @@
   "matrix_work": "E:\\path\\to\\the matrix's TESTDIR",
   "dlc_inputs": "E:\\path\\to\\the files make_patch_test.py dlcs writes",
   "gui_large": "D:\\path\\to\\an NSP that takes over 15 s to compress.nsp",
+  "update_chain": [
+    ["D:\\path\\to\\a small game with two updates [v0].nsp", "D:\\path\\to\\its older update.nsp", "D:\\path\\to\\its newer update.nsp"],
+    ["D:\\path\\to\\a larger game with two updates [v0].nsp", "D:\\path\\to\\its older update.nsp", "D:\\path\\to\\its newer update.nsp"]
+  ],
   "linux_wsl": "the name wsl -l shows for a WSL distribution",
 
   "switch_ip": "192.168.0.2",

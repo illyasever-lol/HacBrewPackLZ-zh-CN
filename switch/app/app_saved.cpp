@@ -15,9 +15,9 @@ namespace {
 constexpr u32 ListMagic = 0x4C504248;  // "HBPL"
 constexpr u32 ListVersion = 3;
 constexpr u32 IndexMagic = 0x46504248;  // "HBPF"
-/// 2 has each title's display version, 3 whether this tool made it, by what's in it rather than its name, and what it came to before, and 4
-/// its largest stream packed solid, so what's known from before gets read again.
-constexpr u32 IndexVersion = 4;
+/// 2 has each title's display version, 3 whether this tool made it, by what's in it rather than its name, and what it came to before, 4
+/// its largest stream packed solid, and 5 what its mark says and whether anyone compressed it, so what's known from before gets read again.
+constexpr u32 IndexVersion = 5;
 
 /// Whatever's saved ends with this, so anything that doesn't was cut off.
 constexpr const char* LastLine = "end\n";
@@ -222,12 +222,16 @@ int App::saveTwice(const char* name, const char* what, const std::string& text) 
     return saved;
 }
 
-/// Said on the screen, once, as it's the sort of thing nobody would otherwise find out about until it's all been lost.
+/// Said on the screen, once, as it's the sort of thing nobody would otherwise find out about until it's all been lost. In the words the lists
+/// use where there are some, and the system's own where there aren't, as this message has no Details to put them behind. The log has both.
 void App::noteSaveProblem(const std::string& what, const std::string& why) {
     logLine("无法保存 " + what + ": " + why);
+    std::string plain = plainReason(why);
+
     sys::Lock lock(_logMutex);
     if (_saveProblem.empty() && !_saveProblemShown)
-        _saveProblem = "无法保存 " + what + ". " + why;
+        _saveProblem = "无法保存 " + what + ". " + (plain == NoPlainReason ? why : plain);
+
 }
 
 // -------------------------------------------------------------------------------------------------------------------
@@ -250,6 +254,11 @@ const std::pair<const char*, bool App::Settings::*> App::SavedFlags[] = {
     // A new name, as the old one was saved off when off was all there was to begin with.
     {"installgamefiles", &Settings::installFiles},
     {"dlcingamefile", &Settings::dlcInGameFile},
+    {"nameid", &Settings::nameId},
+    {"nameversion", &Settings::nameVersion},
+    {"namereadable", &Settings::nameReadable},
+    {"namedlc", &Settings::nameDlc},
+    {"namelz4", &Settings::nameLz4},
     {"deleteinstalled", &Settings::deleteInstalled},
     {"boost", &Settings::boost},
     {"warned", &Settings::warned},
@@ -317,6 +326,7 @@ ConvertOptions App::convertOptions() const {
     options.blockSize = _settings.blockSize;
     options.minSavingPercent = _settings.minSaving;
     options.dlcInGameFile = _settings.dlcInGameFile;
+    options.name = NameParts{_settings.nameId, _settings.nameVersion, _settings.nameDlc, _settings.nameLz4, _settings.nameReadable};
     options.threads = sys::workerCount();
     options.tempDir = _platform.dataFolder() + "/temp";
     // A new copy is always read back from the card, which works out its hash and checks every byte of it in the one read. Kept in memory
@@ -337,6 +347,19 @@ std::string App::filesFromGamesFolder() const { return joinPath(_platform.output
 
 std::string App::cacheKey(const Row& row) const {
     return AnswerGeneration + (_settings.compress ? format("%s|%s|%d|%d", row.key.c_str(), row.fingerprint.c_str(), _settings.level, _settings.blockSize) : format("%s|%s|0|0", row.key.c_str(), row.fingerprint.c_str()));
+}
+
+/// The files the DLC with no file of their own are in, with their sizes, rather than the row's own key: the file made of another of its DLC
+/// before one failed stays, and is the copy the row is made of from then on, which changes that key.
+std::string App::dlcFailureKeyLocked(const Row& row) const {
+    std::set<std::string> holding;
+    for (size_t i = 0; i < row.dlcIds.size() && i < row.dlcFiles.size(); i++) {
+        if (std::find(row.dlcWithoutFile.begin(), row.dlcWithoutFile.end(), row.dlcIds[i]) == row.dlcWithoutFile.end())
+            continue;
+        auto file = _fileIndex.find(row.dlcFiles[i]);
+        holding.insert(format("%s|%lld", row.dlcFiles[i].c_str(), (long long)(file == _fileIndex.end() ? -1 : file->second.size)));
+    }
+    return AnswerGeneration + std::string("dlc|") + joined(std::vector<std::string>(holding.begin(), holding.end()), "|") + DlcFileFailure;
 }
 
 std::string App::rebuiltKey(const std::string& fingerprint) const { return AnswerGeneration + std::string("rebuilt|") + fingerprint; }
@@ -410,16 +433,21 @@ void App::saveCacheSoonLocked() {
 
 void App::rememberEstimateLocked(const Row& row) {
     const SizeEstimate& e = row.estimate;
+    // What a game file to be installed comes to, as installing copies what's compressed across as it is, isn't what it comes to saved as an
+    // NSP, which the same answer stands for: one with any part compressed, or that may have, is worked out again each time instead.
+    if (row.tab == TabFiles && goesOnConsole(row) && (row.compressedPart || row.compressionNotKnown || (e.alreadyCompressed && e.byMakers)))
+        return;
     // What came after the first six goes last, where a version from before it leaves it alone: whether it was measured, what compressing it
-    // freed, whether its makers compressed it, and whether it's a copy an older version made.
+    // freed, whether its makers compressed it, and whether it was compressed before, by anyone.
     // A packed file is kept as the file itself, and what it takes installed as it is with it, whichever it's being compared with now.
     i64 input = e.packedBytes > 0 ? e.packedBytes : e.inputBytes;
     // The twelfth field says this version's way of telling the copies this tool made worked it out, as one that took older ones for its
     // makers' didn't, and they're looked at once more. The thirteenth says it was worked out as games are now: one under 1 GB measured
-    // exactly, one its developer compressed worked out like any other, and a first look never taken for compressed.
-    _cache[cacheKey(row)] = format("%lld %lld %lld %lld %lld %d %d %lld %d %d %lld 1 1", (long long)input, (long long)e.outputBytes, (long long)e.marginBytes,
+    // exactly, one its developer compressed worked out like any other, and a first look never taken for compressed. The fourteenth says a
+    // compressed game was only taken as it is when its mark said making it again gains nothing, as 1.5.2 has it.
+    _cache[cacheKey(row)] = format("%lld %lld %lld %lld %lld %d %d %lld %d %d %lld 1 1 1", (long long)input, (long long)e.outputBytes, (long long)e.marginBytes,
                                    (long long)e.romFsBytes, (long long)e.romFsStoredBytes, e.alreadyCompressed ? 1 : 0, e.measured ? 1 : 0, (long long)e.freedBytes,
-                                   e.byMakers ? 1 : 0, e.olderCopy ? 1 : 0, (long long)e.installedBytes);
+                                   e.byMakers ? 1 : 0, e.wasCompressed ? 1 : 0, (long long)e.installedBytes);
     _previousAnswers.erase(cacheKey(row));
     // A game read in full took minutes, so what it came to is kept straight away. First looks are kept every few seconds.
     if (e.measured)
@@ -456,9 +484,11 @@ bool App::stillGoodFromBefore(const Row& row, const std::string& answer) const {
 bool App::recallEstimateLocked(Row& row) {
     std::string key = cacheKey(row);
     // One file of a game and its DLC, or of DLC without their game, found damaged as it was saved, isn't written and thrown away again each
-    // time this opens, while they go in one file, until its files change or it's analyzed again.
-    if (row.tab == TabFiles && _settings.dlcInGameFile && !installsGameFiles()) {
-        auto failed = _cache.find(key + OneFileFailure);
+    // time this opens, while they go in one file, until its files change or it's analyzed again. Nor, with them apart, is the file of a DLC
+    // with none of its own.
+    bool dlcApart = !_settings.dlcInGameFile && !row.dlcWithoutFile.empty();
+    if (row.tab == TabFiles && (_settings.dlcInGameFile || dlcApart) && !installsGameFiles()) {
+        auto failed = _cache.find(dlcApart ? dlcFailureKeyLocked(row) : key + OneFileFailure);
         if (failed != _cache.end()) {
             row.state = RowState::Failed;
             row.message = failed->second.substr(strlen(RememberedFailure));
@@ -484,25 +514,24 @@ bool App::recallEstimateLocked(Row& row) {
         return false;
     }
     long long input, output, margin, romfs, stored, freed = 0, installed = 0;
-    int compressed, measured = 0, byMakers = 0, olderCopy = 0, told = 0, asNow = 0;
-    int fields = sscanf(remembered->second.c_str(), "%lld %lld %lld %lld %lld %d %d %lld %d %d %lld %d %d", &input, &output, &margin, &romfs, &stored, &compressed,
-                        &measured, &freed, &byMakers, &olderCopy, &installed, &told, &asNow);
+    int compressed, measured = 0, byMakers = 0, was = 0, told = 0, asNow = 0, marked = 0;
+    int fields = sscanf(remembered->second.c_str(), "%lld %lld %lld %lld %lld %d %d %lld %d %d %lld %d %d %d", &input, &output, &margin, &romfs, &stored, &compressed,
+                        &measured, &freed, &byMakers, &was, &installed, &told, &asNow, &marked);
     if (fields < 6)
         return false;
-    // A compressed game remembered from before copies were told apart as they are now is looked at once more: it may be a copy an older
-    // version made, which can come out smaller made again, it says what it freed, and copies made before 1.4 were taken for their makers'.
-    if (compressed && fields < 12)
-        return false;
-    // So is an installed one its developer compressed, which is now worked out like any other game, and one only taken for compressed as a
-    // first look put a part of it under half a percent, which held game data it hadn't compressed.
-    if (compressed && fields < 13 && row.tab == TabInstalled && (byMakers || romfs > 0))
+    // A compressed game remembered from before 1.5.2 is analyzed once more, as it was taken as it is whoever made it, and made again it can come
+    // out smaller: a copy an older version made, or one at a lower level, or one its developer or another tool compressed. So is a game file
+    // with a compressed part its headers say, whose answer took that part as it is. What's left in the file waits for that, so nothing is
+    // written for it now.
+    if (fields < 14 && (compressed || row.compressedPart))
         return false;
     row.hasEstimate = true;
     row.estimate = SizeEstimate{input, output, margin, romfs, stored, compressed != 0};
     row.estimate.measured = measured != 0;
     row.estimate.freedBytes = freed;
     row.estimate.byMakers = byMakers != 0;
-    row.estimate.olderCopy = olderCopy != 0;
+    // Before 1.5.2, the tenth said a copy an older version made, which was compressed, as one its makers compressed was.
+    row.estimate.wasCompressed = was != 0 || row.estimate.byMakers;
     if (installed > 0) {
         row.estimate.packedBytes = input;
         row.estimate.installedBytes = installed;
@@ -655,7 +684,14 @@ void App::loadFileIndex() {
                 title.displayVersion = reader.text();
                 title.icon = reader.icon();
                 title.madeHere = reader.number() != 0;
-                title.originalBytes = reader.big();
+                u32 compressed = reader.number();
+                title.compressed = compressed == 1;
+                title.compressedKnown = compressed != 2;
+                title.mark.madeBy = reader.text();
+                title.mark.originalBytes = reader.big();
+                title.mark.titleId = (u64)reader.big();
+                title.mark.level = (int)reader.number();
+                title.mark.blockSize = (int)reader.number();
                 title.solidBytes = reader.big();
                 entry.titles.push_back(std::move(title));
             }
@@ -701,7 +737,12 @@ void App::saveFileIndex() {
                 writer.text(title.displayVersion);
                 writer.icon(title.icon);
                 writer.number(title.madeHere ? 1 : 0);
-                writer.big(title.originalBytes);
+                writer.number(!title.compressedKnown ? 2 : title.compressed ? 1 : 0);
+                writer.text(title.mark.madeBy);
+                writer.big(title.mark.originalBytes);
+                writer.big((i64)title.mark.titleId);
+                writer.number((u32)title.mark.level);
+                writer.number((u32)title.mark.blockSize);
                 writer.big(title.solidBytes);
             }
         }

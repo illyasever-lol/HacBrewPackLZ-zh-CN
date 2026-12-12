@@ -985,6 +985,54 @@ std::string fitText(Font& font, const std::string& text, float size, float maxWi
     return text.substr(0, end) + ellipsis;
 }
 
+namespace {
+// UTF-8 成对引号/括号：整段作为一个不可拆的阅读单位，避免「分析」被拆成两行。
+const std::string CjkOpen[] = {"「", "『", "（", "【", "《", "〈"};
+const std::string CjkClose[] = {"」", "』", "）", "】", "》", "〉"};
+// 这些标点不能出现在行首；折行时把它们留在上一行（悬挂标点）。
+const std::string CjkNoLineStart[] = {"」", "』", "）", "】", "》", "〉", "，", "。", "！", "？", "：", "；", "、", "…"};
+
+bool isCjkLineStartForbidden(const std::string& unit) {
+    for (const auto& mark : CjkNoLineStart)
+        if (unit.compare(0, mark.size(), mark) == 0)
+            return true;
+    return false;
+}
+
+std::string cjkCodepointAt(const std::string& s, size_t at, size_t& next) {
+    next = at;
+    (void)nextCodepoint(s, next);
+    return s.substr(at, next - at);
+}
+
+std::string cjkWrapUnit(const std::string& s, size_t at, float size, float maxWidth, Font& font, size_t& next) {
+    std::string first = cjkCodepointAt(s, at, next);
+    for (size_t i = 0; i < sizeof(CjkOpen) / sizeof(CjkOpen[0]); ++i) {
+        if (first != CjkOpen[i])
+            continue;
+        size_t end = s.find(CjkClose[i], next);
+        if (end != std::string::npos && end - at <= 96) {
+            std::string group = s.substr(at, end + CjkClose[i].size() - at);
+            if (font.measure(group, size) <= maxWidth) {
+                next = end + CjkClose[i].size();
+                return group;
+            }
+        }
+        // 没有成对闭合时，至少把开引号与后一个字绑在一起，避免行尾留下半个引号。
+        if (next < s.size()) {
+            size_t after = next;
+            std::string second = cjkCodepointAt(s, next, after);
+            if (font.measure(first + second, size) <= maxWidth) {
+                next = after;
+                return first + second;
+            }
+        }
+        break;
+    }
+    return first;
+}
+}  // namespace
+
 std::vector<std::string> wrapText(Font& font, const std::string& text, float size, float maxWidth) {
     std::vector<std::string> lines;
     std::string line;
@@ -994,27 +1042,39 @@ std::vector<std::string> wrapText(Font& font, const std::string& text, float siz
         if (end == std::string::npos)
             end = text.size();
         std::string word = text.substr(position, end - position);
-        std::string candidate = line.empty() ? word : line + " " + word;
-        if (!line.empty() && font.measure(candidate, size) > maxWidth) {
-            lines.push_back(line);
-            line.clear();
-            candidate = word;
-        }
-        if (line.empty() && font.measure(candidate, size) > maxWidth) {
-            // Chinese has no spaces: a whole paragraph arrives as one word. Split it by
-            // UTF-8 codepoint so long CJK text wraps instead of running off the card.
-            for (size_t i = 0; i < candidate.size();) {
-                size_t at = i;
-                (void)nextCodepoint(candidate, i);
-                std::string ch = candidate.substr(at, i - at);
-                if (!line.empty() && font.measure(line + ch, size) > maxWidth) {
-                    lines.push_back(line);
-                    line.clear();
+        if (font.measure(word, size) > maxWidth) {
+            // Chinese has no spaces: a whole paragraph arrives as one word. v40: fill what's
+            // left of the current line before starting a new one, instead of dropping the
+            // whole word down and wasting the rest of the line. That keeps a phrase such as
+            // "317.4 MB内存" or "检查SD卡" from being split across lines. Split into
+            // indivisible reading units; quoted phrases stay together, punctuation never
+            // starts a line.
+            std::string source = line.empty() ? word : " " + word;
+            size_t i = 0;
+            while (i < source.size()) {
+                size_t next = i;
+                std::string unit = cjkWrapUnit(source, i, size, maxWidth, font, next);
+                if (!line.empty() && font.measure(line + unit, size) > maxWidth) {
+                    if (isCjkLineStartForbidden(unit)) {
+                        // Hanging punctuation: keep it with the text it belongs to.
+                        line += unit;
+                    } else {
+                        lines.push_back(line);
+                        line = unit;
+                    }
+                } else {
+                    line += unit;
                 }
-                line += ch;
+                i = next;
             }
         } else {
-            line = candidate;
+            std::string candidate = line.empty() ? word : line + " " + word;
+            if (!line.empty() && font.measure(candidate, size) > maxWidth) {
+                lines.push_back(line);
+                line = word;
+            } else {
+                line = candidate;
+            }
         }
         if (end < text.size() && text[end] == '\n') {
             lines.push_back(line);

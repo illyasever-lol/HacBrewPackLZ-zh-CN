@@ -38,19 +38,6 @@ internal static class Fonts
     public static readonly Font Mono = new(13, "Consolas");
 }
 
-/// <summary>What a game saves, on its bar: one green, stronger the more it saves, as on the Switch. A saving of 10% or less is the quietest,
-/// one of 60% or more the strongest, brighter on dark and deeper on light, so the bigger saving always stands out more from the track.</summary>
-internal static class SavingColor
-{
-    public static Rgb For(double saved)
-    {
-        double strength = Math.Clamp((saved - 0.10) / 0.50, 0, 1);
-        var (quiet, strong) = Theme.IsDark ? (Rgb.Hex(0x277448), Rgb.Hex(0x34C778)) : (Rgb.Hex(0x84C296), Rgb.Hex(0x189652));
-        byte Mix(byte a, byte b) => (byte)Math.Round(a + (b - a) * strength);
-        return new Rgb(Mix(quiet.R, strong.R), Mix(quiet.G, strong.G), Mix(quiet.B, strong.B));
-    }
-}
-
 /// <summary>Glyphs from Segoe MDL2 Assets, which every Windows 10 and 11 has.</summary>
 internal static class Glyph
 {
@@ -71,6 +58,11 @@ internal static class Glyph
     public const char Send = '';
     public const char Log = '';
     public const char Back = '';
+    public const char Rename = '';
+    // The tick box's menu: ticking all, none, or only what's worth it.
+    public const char TickAll = '';
+    public const char UntickAll = '';
+    public const char WorthIt = '';
 }
 
 internal sealed record Palette(

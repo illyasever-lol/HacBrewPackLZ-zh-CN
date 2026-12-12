@@ -162,8 +162,52 @@ internal sealed class NcaFile
     /// <summary>Packed with Zstandard, as in an NSZ or XCZ, which the console can't read, so every installer unpacks it.</summary>
     public bool Packed => _ncz is not null;
 
-    public NcaFile(DataSource raw, string name, Keyset keyset, TicketStore tickets)
+    /// <summary>The version of the title it's part of, which says whether a game has an update in it already.</summary>
+    public uint TitleVersion { get; init; }
+
+    /// <summary>Which NSP(s) each NCA or NCZ name came from, so a damaged one can be found on disk.</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, HashSet<string>> Owners =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Remember the file a content name came from before anything tries to read it.</summary>
+    public static void Remember(string name, string? archiveName)
     {
+        if (string.IsNullOrEmpty(archiveName) || string.IsNullOrEmpty(name))
+            return;
+        string key = name.EndsWith(".nca", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".ncz", StringComparison.OrdinalIgnoreCase)
+            ? name : name + ".nca";
+        Owners.GetOrAdd(key, _ => new HashSet<string>(StringComparer.OrdinalIgnoreCase)).Add(archiveName);
+    }
+
+    /// <summary>"abc.nca section 1: hash check failed..." -> "NCA abc.nca（所属 NSP：Game.nsp）".</summary>
+    public static string ContextFor(string message)
+    {
+        var found = new List<string>();
+        for (int i = 0; i + 4 <= message.Length; i++)
+        {
+            if (message[i] != '.')
+                continue;
+            string ext = message.Substring(i, 4).ToLowerInvariant();
+            if (ext != ".nca" && ext != ".ncz")
+                continue;
+            int start = i;
+            while (start > 0 && (char.IsLetterOrDigit(message[start - 1]) || message[start - 1] is '_' or '-'))
+                start--;
+            string name = message.Substring(start, i + 4 - start);
+            if (name.Length > 4 && Owners.TryGetValue(name, out var owners) && owners.Count > 0)
+            {
+                string trace = $"NCA {name}\n所属 NSP：{string.Join("、", owners)}";
+                if (!found.Contains(trace, StringComparer.Ordinal))
+                    found.Add(trace);
+            }
+            i += 3;
+        }
+        return found.Count == 0 ? "" : string.Join("\n", found);
+    }
+
+    public NcaFile(DataSource raw, string name, Keyset keyset, TicketStore tickets, string? archiveName = null)
+    {
+        Remember(name, archiveName);
         _raw = raw;
         _ncz = raw as NczSource;
         _keyset = keyset;
@@ -281,7 +325,11 @@ internal sealed class NcaFile
                     original = baseNca.OpenPhysical(baseSection);
             }
         }
-        return new IndirectSource(original, physical, table, section.IndirectHeader, Name);
+        if (original is null || baseNca is null)
+            return new IndirectSource(original, physical, table, section.IndirectHeader, Name);
+        string what = $"{Name} section {section.Index}";
+        uint version = baseNca.TitleVersion;
+        return new IndirectSource(original, physical, table, section.IndirectHeader, Name, at => EndsEarly(what, version, at));
     }
 
     /// <summary>
@@ -292,8 +340,8 @@ internal sealed class NcaFile
     public DataSource OpenAsOriginal(NcaFsSection section)
     {
         if (KeptOriginal.FirstOrDefault(s => s.Index == section.Index) is { } kept)
-            return new KeptOriginalSource(OpenRomFsImage(section, null), kept, Name, IsRebuiltCompressed(section) ? "compressed" : "repacked");
-        return IsRebuiltCompressed(section) ? new UncompressedRomFsSource(OpenRomFsImage(section, null)) : OpenPhysical(section);
+            return new KeptOriginalSource(OpenRomFsImage(section, null, why: (_, _) => GameDamaged), kept, Name, IsRebuiltCompressed(section) ? "compressed" : "repacked");
+        return IsRebuiltCompressed(section) ? new UncompressedRomFsSource(OpenRomFsImage(section, null, why: (_, _) => GameDamaged)) : OpenPhysical(section);
     }
 
     /// <summary>For a copy with an update in it already, where that update kept each part of the original, which a newer one reads.</summary>
@@ -400,7 +448,7 @@ internal sealed class NcaFile
             return true;
         try
         {
-            var data = OpenIntegrityData(section, logical, $"{Name} section {section.Index}", "", true);
+            var data = OpenIntegrityData(section, logical, $"{Name} section {section.Index}", null, true);
             long start = section.DataLevelOffset;
             var fromBase = logical.FromOriginal().Where(v => v >= start && v - start < data.Length).ToList();
             var one = new byte[1];
@@ -408,7 +456,9 @@ internal sealed class NcaFile
                 data.Read(fromBase[fromBase.Count * i / 8] - start, one, 0, 1);
             return true;
         }
-        catch (ToolException)
+        // Read as stored, an update made for the original reads past the end of a copy, which doesn't fit it that way either. The Switch says
+        // that as a ToolError.
+        catch (Exception e) when (e is ToolException or ArgumentOutOfRangeException)
         {
             return false;
         }
@@ -416,20 +466,172 @@ internal sealed class NcaFile
 
     /// <summary>The plain RomFS image of a section, with decompression and normally hash checking applied.</summary>
     /// <param name="verify">False only for estimates: hash blocks are large, so checking them defeats reading a small sample.</param>
-    public DataSource OpenRomFsImage(NcaFsSection section, NcaFile? baseNca, bool verify = true)
+    /// <param name="why">What a failed check means, where it isn't an update's: the game an update is read over says it's the game.</param>
+    public DataSource OpenRomFsImage(NcaFsSection section, NcaFile? baseNca, bool verify = true, Func<long, int, string>? why = null)
     {
         if (section.FsType != NcaFsSection.FsRomFs)
             throw new ToolException($"{Name} section {section.Index} is not a RomFS");
 
         var logical = OpenLogical(section, baseNca);
         var hint = section.HasIndirect ? "，或者该升级补丁不属于此本体游戏" : "";
+
         var what = $"{Name} section {section.Index}";
         DataSource data = section.HashType switch
         {
-            NcaFsSection.HashIntegrity or NcaFsSection.HashIntegritySha3 => OpenIntegrityData(section, logical, what, hint, verify),
+            NcaFsSection.HashIntegrity or NcaFsSection.HashIntegritySha3 => OpenIntegrityData(section, logical, what, why, verify),
             _ => throw new ToolException($"{what} has a RomFS with hash type {section.HashType}, which isn't supported"),
         };
         return section.HasCompression ? OpenCompressed(section, data) : data;
+    }
+
+    // What follows "hash check failed at offset ..." in an update's section, for each cause. Help.PlainReason knows them by these words, and
+    // the Switch's engine says the same.
+    private const string GameDamaged = "The game's data there doesn't match its own hashes, so the game is damaged";
+    private const string UpdateDamaged = "The update's own data there doesn't match its hashes, so the update is damaged";
+    private const string Unsure = "The file is damaged, or this update doesn't belong to this base game";
+
+    private static string NeedsOriginal(string kind) => $"The update needs a part of the original game that the {kind} game doesn't have";
+
+    /// <summary>An update that reads past the end of its game's data, as one made for a bigger copy of the game does.</summary>
+    private static string EndsEarly(string what, uint version, long at) =>
+        $"{what}: this update reads the game's data up to 0x{at:x}, past where it ends, so the update was made for a different copy of the game. "
+        + (version > 0 ? $"This one is v{version}, not the original" : "This one is the original");
+
+    /// <summary>
+    /// What a block of an update's section that failed its hash check comes from, found by reading it again in its parts. The game's parts
+    /// have to be in the game file and pass the game's own hashes, or it's the game; a block with none of them is the update's. A block made
+    /// only of the game's data, whole, that the update's hashes don't take means the update was made for another copy of the game. For a
+    /// block that mixes the two, blocks made only of the game's data, spread across the section, say which. It reads a few blocks and writes
+    /// nothing: a solid NCZ isn't read again, as going back could mean decompressing it from its start or into a temporary file. Anything
+    /// that doesn't settle it says it's either.
+    /// </summary>
+    private string WhyMismatch(NcaFsSection section, NcaFile baseNca, IndirectSource logical, long at, int blockSize)
+    {
+        if (at < 0 || baseNca.Sections[section.Index] is not { } baseSection || logical.Original is not { } original)
+            return Unsure;
+        try
+        {
+            var pieces = logical.Pieces(at, blockSize).ToList();
+            if (pieces.Count == 0)
+                return Unsure;
+            if (pieces.All(p => !p.FromOriginal))
+                return UpdateDamaged;
+            if (ReadsInOrder || baseNca.ReadsInOrder)
+                return Unsure;
+            var game = new GameParts(baseNca, baseSection, original);
+            foreach (var p in pieces.Where(p => p.FromOriginal))
+            {
+                if (game.Check(p.Source, p.Length) is { } found)
+                    return found;
+            }
+            if (pieces.All(p => p.FromOriginal))
+                return game.NotForIt;
+
+            // Blocks wholly from the game, read with the update's hashes. A run of them is kept as its first block, how many, and how far
+            // the game's offsets are from the update's.
+            if (OpenIntegrityData(section, logical, "", null, true) is not VerifiedSource data)
+                return Unsure;
+            long start = section.DataLevelOffset;
+            int size = data.BlockSize;
+            var runs = new List<(long First, long Count, long Shift)>();
+            foreach (var p in logical.Pieces(start, data.Length).Where(p => p.FromOriginal))
+            {
+                long first = (p.Virtual - start + size - 1) / size, end = (p.Virtual + p.Length - start) / size;
+                if (end > first)
+                    runs.Add((first, end - first, p.Source - p.Virtual));
+            }
+            long total = runs.Sum(r => r.Count);
+            int samples = (int)Math.Min(64, total);
+            for (int i = 0; i < samples; i++)
+            {
+                long k = total * i / samples;
+                int r = 0;
+                for (; k >= runs[r].Count; r++)
+                    k -= runs[r].Count;
+                long block = runs[r].First + k;
+                if (game.Check(start + block * size + runs[r].Shift, size) is { } found)
+                    return found;
+                if (!data.BlockFits(block))
+                    return game.NotForIt;
+            }
+            return samples > 0 ? UpdateDamaged : Unsure;
+        }
+        // A read outside the game's section, too, which the Switch says as a ToolError, and running out of memory, which only stops this.
+        catch (Exception e) when (e is ToolException or IOException or UnauthorizedAccessException or ArgumentOutOfRangeException or OutOfMemoryException)
+        {
+            return Unsure;
+        }
+    }
+
+    /// <summary>The game an update is read over, as the update reads it: whether the game file holds each part and it passes the game's own hashes.</summary>
+    private sealed class GameParts(NcaFile game, NcaFsSection section, DataSource original)
+    {
+        private readonly SparseSource? _sparse = section.HasSparse ? game.OpenSparse(section) as SparseSource : null;
+        private VerifiedSource? _own;
+        private bool _ownOpened;
+
+        /// <summary>Why a stretch the update reads from the game is wrong, or null if the game file has it and it passes the game's hashes.</summary>
+        public string? Check(long offset, long length)
+        {
+            if (original is KeptOriginalSource kept && !kept.Holds(offset, length))
+                return NeedsOriginal(kept.Kind);
+            if (section.HasSparse && _sparse?.Holds(offset, length) != true)
+                return NeedsOriginal("cut-down");
+            // A smaller game than the one the update was made for. A copy this app made gives zeros there, as the original's padding has.
+            if (original is not KeptOriginalSource and not UncompressedRomFsSource && offset + length > original.Length)
+                return NotForIt;
+
+            // A copy this app made is read through its own hashes. The hash levels it gives as the original's are worked out from all of its
+            // game data, which would mean reading all of it, and can't be wrong by themselves, so only what follows them is read.
+            if (original is KeptOriginalSource or UncompressedRomFsSource)
+            {
+                try
+                {
+                    long first = original is UncompressedRomFsSource copy ? Math.Max(offset, copy.LevelsSize) : offset;
+                    if (first < offset + length)
+                        original.Read(first, new byte[offset + length - first], 0, (int)(offset + length - first));
+                    return null;
+                }
+                catch (MismatchException)
+                {
+                    return GameDamaged;
+                }
+            }
+
+            if (!_ownOpened)
+            {
+                _ownOpened = true;
+                try
+                {
+                    _own = game.OpenIntegrityData(section, original, game.Name, null, true) as VerifiedSource;
+                }
+                catch (MismatchException)
+                {
+                    // A game cut down may not have its own hash levels any more.
+                    return section.HasSparse ? Unsure : GameDamaged;
+                }
+            }
+            if (_own is null)
+                return Unsure;
+            long start = section.DataLevelOffset, size = _own.BlockSize;
+            long from = Math.Max(offset, start) - start, to = Math.Min(offset + length, start + _own.Length) - start;
+            for (long block = from / size; block * size < to; block++)
+            {
+                if (!_own.BlockFits(block))
+                    return GameDamaged;
+            }
+            return null;
+        }
+
+        /// <summary>What a game file that's whole but isn't what the update was made for means.</summary>
+        public string NotForIt => original switch
+        {
+            KeptOriginalSource kept => NeedsOriginal(kept.Kind),
+            UncompressedRomFsSource => NeedsOriginal("compressed"),
+            _ when game.TitleVersion > 0 =>
+                $"The game's data there is whole, but this update was made for a different copy of the game. This one is v{game.TitleVersion}, not the original",
+            _ => "The game's data there is whole, but this update was made for a different copy of the game. This one is the original",
+        };
     }
 
     public Pfs0Archive OpenPfs0(NcaFsSection section, NcaFile? baseNca, bool verify = true) =>
@@ -463,7 +665,9 @@ internal sealed class NcaFile
         return table;
     }
 
-    private DataSource OpenIntegrityData(NcaFsSection section, DataSource logical, string what, string hint, bool wantVerify)
+    /// <param name="why">What a failed check means, given where the block is in <paramref name="logical"/> and its size (-1 and 0 for a hash
+    /// table too short); null for a plain "The file is damaged".</param>
+    private DataSource OpenIntegrityData(NcaFsSection section, DataSource logical, string what, Func<long, int, string>? why, bool wantVerify)
     {
         var h = section.Header.AsSpan();
         if (!h.Slice(0x08, 4).SequenceEqual("IVFC"u8))
@@ -510,10 +714,12 @@ internal sealed class NcaFile
         {
             var bytes = new byte[sizes[level]];
             logical.Read(offsets[level], bytes, 0, bytes.Length);
-            VerifiedSource.CheckBlocks(new BytesSource(bytes), 0, Math.Min(sizes[level], used[level] << orders[level]), hashes, 1 << orders[level], what, hint);
+            VerifiedSource.CheckBlocks(new BytesSource(bytes), 0, Math.Min(sizes[level], used[level] << orders[level]), hashes, 1 << orders[level], what, At(level));
             hashes = bytes;
         }
-        return new VerifiedSource(data, hashes, 1 << orders[levels - 1], what, hint);
+        return new VerifiedSource(data, hashes, 1 << orders[levels - 1], what, At(levels - 1));
+
+        Func<long, string>? At(int level) => why is null ? null : at => at < 0 ? why(-1, 0) : why(offsets[level] + at, 1 << orders[level]);
     }
 
     private const long MostHashLevel = 1L << 30;
@@ -551,6 +757,7 @@ internal sealed class UncompressedRomFsSource : DataSource
     }
 
     public override long Length => _levelsSize + _dataSize;
+    public long LevelsSize => _levelsSize;
     public override bool ReadsAtOnce => _image.ReadsAtOnce;
 
     public override void Read(long offset, byte[] buffer, int bufferOffset, int count)

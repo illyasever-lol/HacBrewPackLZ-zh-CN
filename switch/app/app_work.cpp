@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <new>
 
+#include "../core/cardcheck.h"
 #include "../core/remote.h"
 
 namespace hbp {
@@ -17,7 +18,7 @@ namespace {
 
 constexpr const char* StepCompress = "压缩";
 /// Reading all of it, writing nothing, for a game a first look can't vouch for, before anything of it is written.
-constexpr const char* StepMeasure = "Measure it";
+constexpr const char* StepMeasure = "测算";
 /// Installing what's already compressed only copies it across, without compressing any of it again.
 constexpr const char* StepCopy = "复制过去";
 constexpr const char* StepPrepare = "检查内容";
@@ -27,9 +28,70 @@ constexpr const char* StepHash = "为主机准备文件";
 constexpr const char* StepCheckNsp = "校验写入内容";
 constexpr const char* StepFirmware = "回读";
 constexpr const char* StepSwap = "替换";
+/// Check the SD card's three steps.
+constexpr const char* StepWriteTest = "写入";
+constexpr const char* StepReadTest = "回读";
+constexpr const char* StepDeleteTest = "删除";
 
-const char* const NotEnoughMemory = "内存不足，无法处理此项";
-const char* const Unexpected = "发生意外错误：";
+/// The card check's test files, in a folder of their own on the SD card. A request the system turns down (2001-0106) is asked again a
+/// second later, as it goes through in the end; only one turned down again and again is given up on.
+class CardCheckOnCard : public CardCheckFiles {
+public:
+    CardCheckOnCard(std::string folder, std::function<bool()> stopAsked) : _folder(std::move(folder)), _stop(std::move(stopAsked)) {}
+
+    void create(int file, i64 size) override {
+        _open.reset();
+        again([&] { _open.reset(new sys::File(path(file), sys::File::Mode::Sized, size)); });
+        _openFile = file;
+    }
+
+    void write(int file, i64 at, const u8* data, size_t size) override {
+        if (!_open || _openFile != file)
+            throw ToolError("测试文件尚未建立就尝试写入");
+        again([&] { _open->write(at, data, size); });
+    }
+
+    void close(int) override {
+        if (!_open)
+            return;
+        again([&] { _open->flush(); });
+        _open->close();
+        _open.reset();
+    }
+
+    void read(int file, i64 at, u8* data, size_t size) override {
+        again([&] {
+            sys::File reading(path(file), sys::File::Mode::Read);
+            reading.read(at, data, size);
+        });
+    }
+
+private:
+    std::string path(int file) const { return _folder + format("/test %05d.bin", file); }
+
+    template <typename Attempt>
+    void again(Attempt attempt) {
+        for (int tries = 1;; tries++) {
+            try {
+                attempt();
+                return;
+            } catch (const ToolError& e) {
+                if (!refusedBySystem(e.what()) || tries >= 10 || _stop())
+                    throw;
+                sys::sleepMs(1000);
+            }
+        }
+    }
+
+    std::string _folder;
+    std::function<bool()> _stop;
+    std::unique_ptr<sys::File> _open;
+    int _openFile = -1;
+};
+
+const char* const NotEnoughMemory = "There isn't enough memory for this one";
+const char* const Unexpected = "Something unexpected went wrong: ";
+
 
 /// What the heap was like the last time memory ran out, as it ran out, before anything was let go. The handler that takes it can't allocate.
 std::atomic<i64> g_ranOutInUse{-1};
@@ -109,37 +171,24 @@ std::unique_ptr<App::LoadedGame> App::loadGame(u64 application) {
 // -------------------------------------------------------------------------------------------------------------------
 // Analyzing
 
-/// A copy an older version made is worked out like any other game, as made again it can come out smaller, and it says what compressing it freed.
-static void noteOlderCopy(const TitleJob& job, const ConvertOptions& options, SizeEstimate& estimate) {
-    if (!options.improveOlderCopies || job.update)
-        return;
-    if (isMadeByThisTool(job)) {
-        estimate.olderCopy = true;
-        estimate.freedBytes = freedBy(job, options);
-    } else if (hasCompressedGameData(job)) {
-        // Its developer compressed it, and what's worked out is what making it again here would come to.
-        estimate.byMakers = true;
-    }
-}
-
-/// There's no working out what a game would gain if all of it is already stored the way this would store it. A copy this tool made still
-/// says what compressing it freed. A copy an older version made, or one its developer compressed, is worked out like any other game.
-SizeEstimate App::estimateJob(const TitleJob& job, const ConvertOptions& options) {
-    if (isAlreadyCompressed(job, options))
-        return alreadyCompressedEstimate(job, options);
-    SizeEstimate estimate = estimateTitle(job, options);
-    noteOlderCopy(job, options, estimate);
-    return estimate;
-}
-
-SizeEstimate App::measureJob(const TitleJob& job, const ConvertOptions& options) {
-    if (isAlreadyCompressed(job, options)) {
+/// What compressing a title comes to, from a first look or from reading all of it. One that compressing leaves as it is (asItIs) isn't read: a
+/// copy this tool made says what compressing it freed. Anything else compressed before, by this tool, its developer or another tool, is worked
+/// out like any other game, as made again it can come out smaller, and who made it goes in the log.
+SizeEstimate App::workOutJob(const TitleJob& job, const ConvertOptions& options, bool measure, bool asItIs) {
+    if (asItIs) {
         SizeEstimate same = alreadyCompressedEstimate(job, options);
-        same.measured = true;
+        same.measured = measure;
         return same;
     }
-    SizeEstimate estimate = measureTitle(job, options);
-    noteOlderCopy(job, options, estimate);
+    SizeEstimate estimate = measure ? measureTitle(job, options) : estimateTitle(job, options);
+    estimate.wasCompressed = hasCompressedGameData(job);
+    bool ours = estimate.wasCompressed && isMadeByThisTool(job);
+    estimate.byMakers = estimate.wasCompressed && !ours;
+    // With an update made part of it, what the copy says it came to before is only part of what it is now.
+    if (ours && !job.update)
+        estimate.freedBytes = freedBy(job, options);
+    if (estimate.wasCompressed && !measure)
+        logLine(job.displayName() + ": compressed before, by " + makerOf(job));
     return estimate;
 }
 
@@ -169,19 +218,22 @@ bool App::estimateOnPc(const Row& row, SizeEstimate& estimate, bool measure) {
     } catch (const ToolError&) {
         return false;
     }
-    long long in = 0, out = 0, margin = 0, romFs = 0, stored = 0, freed = 0;
-    int compressed = 0, measured = 0, byMakers = 0;
-    if (sscanf(answer.c_str(), "%lld %lld %lld %lld %lld %d %d %lld %d", &in, &out, &margin, &romFs, &stored, &compressed, &measured, &freed, &byMakers) < 6)
+    long long in = 0, out = 0, margin = 0, romFs = 0, stored = 0, freed = 0, installed = 0;
+    int compressed = 0, measured = 0, byMakers = 0, was = 0;
+    int fields = sscanf(answer.c_str(), "%lld %lld %lld %lld %lld %d %d %lld %d %lld %d", &in, &out, &margin, &romFs, &stored, &compressed, &measured, &freed, &byMakers,
+                        &installed, &was);
+    if (fields < 6)
+        return false;
+    // A PC from before 1.5.2, without the eleventh, says compressed for anything all compressed, whoever made it, which is worked out here.
+    if (compressed && fields < 11)
         return false;
     estimate = SizeEstimate();
     estimate.measured = measured != 0;
     estimate.freedBytes = freed;
     estimate.byMakers = byMakers != 0;
+    estimate.wasCompressed = fields >= 11 ? was != 0 : estimate.byMakers;
     // What a packed file takes installed as it is, which an older PC doesn't say.
-    long long skip = 0, installed = 0;
-    int flag = 0;
-    if (sscanf(answer.c_str(), "%lld %lld %lld %lld %lld %d %d %lld %d %lld", &skip, &skip, &skip, &skip, &skip, &flag, &flag, &skip, &flag, &installed) == 10 &&
-        installed > 0) {
+    if (fields >= 10 && installed > 0) {
         estimate.packedBytes = row.now;
         estimate.installedBytes = installed + std::max<i64>(row.now - in, 0);
     }
@@ -196,21 +248,42 @@ bool App::estimateOnPc(const Row& row, SizeEstimate& estimate, bool measure) {
     return true;
 }
 
+/// DLC without their game that one file holds together, with Game and DLC in one file, and that this tool made: there's nothing to make of them
+/// when all of each is compressed already, as on the PC (TitleSet.DlcHeld).
+static bool heldTogether(const std::vector<const TitleJob*>& jobs, const ConvertOptions& options) {
+    if (!options.dlcInGameFile || jobs.size() < 2)
+        return false;
+    bool ours = false;
+    for (const TitleJob* job : jobs) {
+        if (job->isBaseGame() || job->main->archive != jobs[0]->main->archive)
+            return false;
+        ours = ours || isMadeByThisTool(*job);
+    }
+    return ours;
+}
+
+/// A DLC this tool compressed, all of it, beside its game's copy that's made again: on the console, and in a file of its own with Game and DLC in
+/// one file off, it's left as it is (compressInstalled, saveNsps), as made again it would only be written over with the same bytes. As this
+/// tool's DLC with --separatedlc on the PC.
+static bool ownDlcStays(const TitleJob& job, const ConvertOptions& options) {
+    return !job.isBaseGame() && isMadeByThisTool(job) && allCompressedAsItIs(job, options);
+}
+
 SizeEstimate App::estimateRow(const Row& row) { return workOutRow(row, false); }
 
 SizeEstimate App::measureRow(const Row& row) { return workOutRow(row, true); }
 
 SizeEstimate App::workOutRow(const Row& row, bool measure) {
     ConvertOptions options = convertOptions();
-    // On the console, a copy an older version made, or one its developer compressed, can come out smaller made again.
-    options.improveOlderCopies = row.tab == TabInstalled;
     // A game under 1 GB is measured exactly, every block compressed: it takes little longer, and a margin would be most of what it saves.
     if (measure && row.now < MeasureExactlyBelow)
         options.measureEvery = 1;
+    // A game file that's installed has what's compressed in it copied across as it is, whoever compressed it, so that's what it comes to.
+    bool installing = row.tab != TabInstalled && goesOnConsole(row);
     std::string where = !row.extracted.empty() ? row.extracted : row.mainFile;
     // A PC sharing the game works it out far faster than reading samples of it across the network would, and reading all of it far faster still.
     SizeEstimate fromPc;
-    if (row.tab != TabInstalled && remote::isRemote(where) && estimateOnPc(row, fromPc, measure) && fromPc.measured == measure)
+    if (row.tab != TabInstalled && remote::isRemote(where) && estimateOnPc(row, fromPc, measure) && fromPc.measured == measure && !(installing && fromPc.wasCompressed))
         return fromPc;
     // Only a USB drive can be a hard drive. A large game on the SD card can be slow to read as well, but that's not from going looking.
     auto drives = _platform.drives();
@@ -225,7 +298,7 @@ SizeEstimate App::workOutRow(const Row& row, bool measure) {
         // What's installed may be a copy this compressed, which an update doesn't always fit.
         if (row.overInstalled)
             checkUpdateFits(job, false);
-        return measure ? measureJob(job, options) : estimateJob(job, options);
+        return workOutJob(job, options, measure, installing ? allCompressedAsItIs(job, options) : staysAsItIs(job, options, false, false));
     }
 
     // A base game with its update and each DLC come to one row.
@@ -245,25 +318,44 @@ SizeEstimate App::workOutRow(const Row& row, bool measure) {
         }
         keep = std::shared_ptr<LoadedGame>(std::move(loaded));
     }
+    // Its DLC go with the game's copy when that stays as it is, as compressing leaves them (staysAsItIs), and so do DLC one file holds together.
+    // The game's copy stays as it is too when it's only made again to give a DLC a file of its own, as saveNsps leaves it, and this tool's DLC
+    // stays as it is beside its game made again, on the console and in a file of its own (ownDlcStays). A DLC with no file of its own gets one.
+    bool gameKept = false, hasGame = false;
+    for (const TitleJob* job : jobs) {
+        hasGame = hasGame || job->isBaseGame();
+        gameKept = gameKept || (job->isBaseGame() && (!row.dlcWithoutFile.empty() || staysAsItIs(*job, options, false, false)));
+    }
+    bool held = row.tab != TabInstalled && heldTogether(jobs, options);
+    bool ownApart = row.tab == TabInstalled || (hasGame && !options.dlcInGameFile);
     SizeEstimate total;
     double margin = 0;
     i64 covered = 0;
     // DLC with no game data to it says nothing either way.
-    bool anyCompressed = false, anyNot = false, anyByMakers = false, anyPacked = false;
+    bool anyCompressed = false, anyNot = false, anyPacked = false;
+    // Compressed before, and by whom, as far as making it again goes: a part compressing leaves as it is, such as this tool's copy beside a
+    // DLC that's to go in its file, doesn't count, unless all of it is left as it is.
+    bool anyWas = false, anyByMakers = false, againWas = false, againByMakers = false;
     for (const TitleJob* job : jobs) {
-        SizeEstimate one = measure ? measureJob(*job, options) : estimateJob(*job, options);
+        bool needsFile = std::find(row.dlcWithoutFile.begin(), row.dlcWithoutFile.end(), job->main->meta.titleId) != row.dlcWithoutFile.end();
+        bool asItIs = installing ? allCompressedAsItIs(*job, options)
+                    : job->isBaseGame() ? gameKept
+                                        : !needsFile && (staysAsItIs(*job, options, gameKept, held) || (ownApart && ownDlcStays(*job, options)));
+        SizeEstimate one = workOutJob(*job, options, measure, asItIs);
         anyCompressed = anyCompressed || one.alreadyCompressed;
         // A part with no game data compressing would touch, such as DLC with a few hundred bytes of it, says nothing either way. Any other part
         // that isn't compressed makes a game that isn't, whatever a first look says it gains, as only reading all of it can say it gains
-        // nothing: a first look under half a percent made a whole game with DLC count as compressed. A copy an older version made, or one its
-        // developer compressed, is to be looked at too.
-        anyNot = anyNot || one.olderCopy || (!one.alreadyCompressed && one.romFsBytes > 0);
+        // nothing: a first look under half a percent made a whole game with DLC count as compressed. One compressed before, by anyone, that
+        // compressing doesn't leave as it is, is to be looked at too.
+        anyNot = anyNot || (one.wasCompressed && !one.alreadyCompressed) || (!one.alreadyCompressed && one.romFsBytes > 0);
+        anyWas = anyWas || one.wasCompressed;
         anyByMakers = anyByMakers || one.byMakers;
+        againWas = againWas || (one.wasCompressed && !one.alreadyCompressed);
+        againByMakers = againByMakers || (one.byMakers && !one.alreadyCompressed);
         // What's installed as it is, for a row with a packed file in it: each packed part unpacked, and the rest as it is.
         total.installedBytes += one.packedBytes > 0 ? one.installedBytes : one.inputBytes;
         anyPacked = anyPacked || one.packedBytes > 0;
         total.freedBytes += one.freedBytes;
-        total.olderCopy = total.olderCopy || one.olderCopy;
         total.outputBytes += one.outputBytes;
         total.romFsBytes += one.romFsBytes;
         total.romFsStoredBytes += one.romFsStoredBytes;
@@ -272,7 +364,10 @@ SizeEstimate App::workOutRow(const Row& row, bool measure) {
     }
     total.marginBytes = (i64)sqrt(margin);
     total.alreadyCompressed = anyCompressed && !anyNot;
-    total.byMakers = anyByMakers && total.freedBytes == 0;
+    // Any part made again that its developer or another tool compressed makes it so for the whole, as making that part again is what has its
+    // updates need the original.
+    total.wasCompressed = total.alreadyCompressed ? anyWas : againWas;
+    total.byMakers = total.alreadyCompressed ? anyByMakers : againByMakers;
     total.measured = measure;
     total.inputBytes = row.now;
     // Whatever couldn't be gone through stays just as big as it is.
@@ -407,7 +502,8 @@ void App::workOutOne(const std::string& key, bool measuring, int& tab) {
     found->message = failure;
     if (failure.empty()) {
         // Where it is on the list on the screen, or would be: how many are shown above it. The pointer stays on the game it's on, whether
-        // this one goes from the list above it or comes onto it there, unless it's at the top, which is where the best one is.
+        // this one goes from the list above it or comes onto it there, unless it's at the top of a list that isn't the person's, which is
+        // where the best one is (focusedKeysLocked).
         int above = 0;
         for (auto& row : _rows) {
             if (&row == found)
@@ -428,11 +524,12 @@ void App::workOutOne(const std::string& key, bool measuring, int& tab) {
         if (found->tab == _tab && _tab < TabCount && shown != wasShown) {
             if (wasShown && above < _focus[_tab])
                 _focus[_tab]--;
-            else if (shown && above <= _focus[_tab] && _focus[_tab] > 0)
+            else if (shown && above <= _focus[_tab] && (_focus[_tab] > 0 || _listYours[_tab]))
                 _focus[_tab]++;
         }
     } else {
-        if (!found->byHand)
+        // A tick that's the person's stays, unless the game can't be done at all.
+        if (!found->chosen() || cantBeUsed(failure))
             found->ticked = false;
         // Reading a game in full that turns out damaged would only go the same way each time the app opened, after minutes of reading,
         // so that's remembered too, until it's analyzed again by hand or the game changes.
@@ -537,16 +634,28 @@ void App::firstLooksWhileMeasuring() {
 // -------------------------------------------------------------------------------------------------------------------
 // Making room
 
+i64 App::sizeOf(Storage storage) { return _console ? std::max<i64>(_console->totalBytes(storage), 0) : 0; }
+
+i64 App::cardSizeFor(const std::string& folder) { return folder.rfind("sdmc:", 0) == 0 ? std::max<i64>(sys::totalSpace("sdmc:/"), 0) : 0; }
+
+/// What's said about the 2% of the console's storage that stays free, when that's what it is.
+static std::string keptSaid(i64 keep, i64 total) {
+    return keep > RoomToKeep ? format(". %s always stays free there while this app works", keptFree(keep, total).c_str()) : "";
+}
+
 /// Refuses early rather than run out of room halfway. The new copy goes beside the old one, wherever that is.
 void App::needRoom(Storage storage, i64 output, i64 copy) {
-    i64 needed = output + copy + RoomToSpare;
+    i64 total = sizeOf(storage), keep = roomToKeepOn(total);
+    i64 needed = output + copy + keep;
     i64 free = _console ? _console->freeBytes(storage) : sys::freeSpace(_platform.dataFolder());
     if (free >= needed)
         return;
     if (copy > 0)
         throw ToolError(format("处理期间需要 %s 可用空间（%s），其中 %s 用于紧凑 NSZ 的临时副本，当前只有 %s", formatSize(needed).c_str(),
-                               storageName(storage), formatSize(copy).c_str(), formatSize(free).c_str()));
-    throw ToolError(format("处理期间需要 %s 可用空间（%s），当前只有 %s。先压缩小游戏可以腾出空间", formatSize(needed).c_str(), storageName(storage), formatSize(free).c_str()));
+                               storageName(storage), formatSize(copy).c_str(), formatSize(free).c_str(), keptSaid(keep, total).c_str()));
+    throw ToolError(format("处理期间需要 %s 可用空间（%s），当前只有 %s。先压缩小游戏可以腾出空间", formatSize(needed).c_str(),
+                           storageName(storage), formatSize(free).c_str(), keptSaid(keep, total).c_str()));
+
 }
 
 void App::needRoomIn(const std::string& folder, i64 output, i64 copy) {
@@ -555,19 +664,34 @@ void App::needRoomIn(const std::string& folder, i64 output, i64 copy) {
         throw ToolError("文件夹 " + folder + " 无法访问。如果在 USB 盘上，请确认已插好。");
     if (output >= sys::largestFile(folder))
         throw ToolError(format("成品大小为 %s，%s 放不下这么大的文件。FAT32 单文件上限 4 GB，需改用 exFAT 或 NTFS", formatSize(output).c_str(), folder.c_str()));
-    i64 needed = output + copy + RoomToSpare;
+    i64 total = cardSizeFor(folder), keep = roomToKeepOn(total);
+    i64 needed = output + copy + keep;
+
     i64 free = sys::freeSpace(folder);
     if (free >= needed)
         return;
     if (copy > 0)
         throw ToolError(format("需要 %s 可用空间（%s），其中 %s 用于紧凑 NSZ 的临时副本，当前只有 %s", formatSize(needed).c_str(), folder.c_str(),
-                               formatSize(copy).c_str(), formatSize(free).c_str()));
-    throw ToolError(format("%s 需要 %s 可用空间，当前只有 %s", formatSize(needed).c_str(), folder.c_str(), formatSize(free).c_str()));
+                               formatSize(copy).c_str(), formatSize(free).c_str(), keptSaid(keep, total).c_str()));
+    throw ToolError(format("%s 需要 %s 可用空间，当前只有 %s", formatSize(needed).c_str(), folder.c_str(), formatSize(free).c_str(), keptSaid(keep, total).c_str()));
+
 }
 
 i64 App::solidMemory() { return std::max<i64>(sys::spareMemory() - (256LL << 20), 0); }
 
 i64 App::temporaryCopy(const Row& row) { return row.solidBytes > 0 ? std::max<i64>(row.solidBytes - solidMemory(), 0) : 0; }
+
+/// The game's copy that saving leaves as it is (keptBytes) takes no room. What's left is counted at no less than its size now and an eighth
+/// more, as an estimate from a PC, or one remembered from before Game and DLC in one file was changed, can count the copy smaller than it is.
+/// It's never counted at more than the whole estimate, copy and all, so a DLC that compresses well beside a small copy isn't turned down for
+/// room, or FAT32's 4 GB, that it fits in.
+i64 App::savingNeeds(const Row& row, const SizeEstimate& estimate) {
+    i64 output = estimate.outputBytes + estimate.marginBytes;
+    if (row.keptBytes <= 0)
+        return output;
+    i64 rest = row.now - row.keptBytes;
+    return std::min(output, std::max(output - row.keptBytes, rest + rest / 8));
+}
 
 /// Somewhere on the SD card, where a temporary copy goes, rather than on a USB drive.
 bool App::onTheSdCard(const std::string& path) {
@@ -583,6 +707,9 @@ bool App::goesOnConsole(const Row& row) const {
     return _console && (_installNow || _settings.installFiles);
 }
 
+/// An NSZ or XCZ, packed tighter than the console packs.
+static bool packedTighter(const std::string& path) { return endsWithNoCase(path, ".nsz") || endsWithNoCase(path, ".xcz"); }
+
 /// Goes through what's ticked to see what fits, in the order given unless what one game frees is what makes room for another.
 App::RoomPlan App::planRoom() {
     struct Item {
@@ -594,6 +721,8 @@ App::RoomPlan App::planRoom() {
         /// A temporary copy on the SD card while it's worked on, wherever the game goes, which is gone again afterwards.
         i64 copy = 0;
         std::string tooLarge;
+        /// What its copy is counted at when it isn't analyzed yet. Zero once it is.
+        i64 guessed = 0;
     };
 
     std::string folder = nspFolder();
@@ -615,9 +744,21 @@ App::RoomPlan App::planRoom() {
             Item item;
             item.key = row->key;
             item.name = row->name;
-            // Compressed, what's made can't come to much more than what it's made from, and not compressed, it's already been worked out.
-            i64 output = row->hasEstimate ? row->estimate.outputBytes + row->estimate.marginBytes : row->now + row->now / 8;
-            item.peak = output + RoomToSpare;
+            // Compressed, what's made can't come to much more than what it's made from, and not compressed, it's already been worked out. Not
+            // analyzed yet, a game with nothing compressed in it counts 1% more, as what doesn't shrink is stored as it is, and one with
+            // something compressed already counts an eighth more, as an NSZ or XCZ is packed tighter than the console packs. The job measures
+            // each one before it writes anything (the owner, 2026-11-25).
+            bool packed = row->compressedFile || row->compressedPart || row->compressionNotKnown || row->byMakers || row->solidBytes > 0 ||
+                          packedTighter(row->mainFile) || packedTighter(row->updateFile) ||
+                          std::any_of(row->dlcFiles.begin(), row->dlcFiles.end(), packedTighter);
+            // Saved, the game's copy beside a DLC given a file of its own stays as it is (savingNeeds). Installed, it's written too.
+            bool saving = !goesOnConsole(*row);
+            i64 rest = row->now - (saving ? row->keptBytes : 0);
+            i64 output = !row->hasEstimate ? rest + rest / (packed ? 8 : 100)
+                       : saving            ? savingNeeds(*row, row->estimate)
+                                           : row->estimate.outputBytes + row->estimate.marginBytes;
+            item.guessed = row->hasEstimate ? 0 : output;
+            item.peak = output;
             item.copy = temporaryCopy(*row);
             if (goesOnConsole(*row)) {
                 bool toConsole = row->tab == TabInstalled ? row->storage == Storage::Nand : _settings.installToConsole || _consoleOnce;
@@ -634,6 +775,19 @@ App::RoomPlan App::planRoom() {
             items.push_back(std::move(item));
         }
     }
+
+    // What always stays free in each place, and how big that is: 2% of the console's storage, and RoomToKeep on a USB drive.
+    std::map<std::string, i64> sizes;
+    auto sizeIn = [&](const std::string& pool) -> i64 {
+        auto found = sizes.find(pool);
+        if (found != sizes.end())
+            return found->second;
+        i64 bytes = pool == "Console" ? sizeOf(Storage::Nand) : pool == "SD" ? (_console ? sizeOf(Storage::Sd) : cardSizeFor(folder)) : 0;
+        return sizes[pool] = bytes;
+    };
+    auto keepIn = [&](const std::string& pool) { return roomToKeepOn(sizeIn(pool)); };
+    for (auto& item : items)
+        item.peak += keepIn(item.pool);
 
     std::map<std::string, i64> free;
     auto freeIn = [&](const std::string& pool) -> i64& {
@@ -655,7 +809,7 @@ App::RoomPlan App::planRoom() {
         where = item.pool;
         i64 missing = item.peak - freeIn(item.pool);
         if (item.copy > 0) {
-            i64 onSd = item.copy + (item.pool == "SD" ? item.peak : RoomToSpare) - freeIn("SD");
+            i64 onSd = item.copy + (item.pool == "SD" ? item.peak : keepIn("SD")) - freeIn("SD");
             if (onSd > missing) {
                 missing = onSd;
                 where = "SD";
@@ -685,7 +839,14 @@ App::RoomPlan App::planRoom() {
             continue;
         plan.wontFit.push_back(items[i].name);
         std::string where;
-        plan.mostNeeded = std::max(plan.mostNeeded, shortOf(items[i], where));
+        i64 missing = shortOf(items[i], where);
+        if (missing > plan.mostNeeded && items[i].tooLarge.empty()) {
+            plan.kept = keepIn(where);
+            plan.keptTotal = sizeIn(where);
+            plan.guessed = items[i].guessed;
+            plan.guessedName = items[i].name;
+        }
+        plan.mostNeeded = std::max(plan.mostNeeded, missing);
         plan.countsCopy = plan.countsCopy || (where == "SD" && items[i].copy > 0);
         if (!items[i].tooLarge.empty())
             plan.reason = items[i].tooLarge;
@@ -701,7 +862,7 @@ App::RoomPlan App::planRoom() {
 std::vector<const char*> App::stepsFor(const Row& row) const {
     std::vector<const char*> steps = stepsOfWorkFor(row);
     // One a first look can't vouch for is read in full first, to know whether it's worth it.
-    if (_settings.compress && row.hasEstimate && row.notSure && !row.byHand)
+    if (_settings.compress && row.hasEstimate && row.notSure && !row.chosen())
         steps.insert(steps.begin(), StepMeasure);
     return steps;
 }
@@ -752,13 +913,14 @@ void App::workPlannedFor(const Row& row, JobKind kind, i64 (&planned)[2]) const 
     if (goesOnConsole(row) || (_settings.compress && gameData > 0))
         planned[1] = output;
     // One a first look can't vouch for is read in full first, as reading a copy back does.
-    if (_settings.compress && row.hasEstimate && row.notSure && !row.byHand)
+    if (_settings.compress && row.hasEstimate && row.notSure && !row.chosen())
         planned[1] += row.estimate.romFsBytes > 0 ? row.estimate.romFsBytes : row.now;
 }
 
 void App::prepareJob(const std::vector<std::string>& keys, JobKind kind) {
     sys::Lock lock(_mutex);
     _results.clear();
+    _resultsEmptyTitle = "未做任何更改";
     _jobKeys = keys;
     _freeBefore[0] = _freeSd;
     _freeBefore[1] = _freeNand;
@@ -967,6 +1129,27 @@ static const char* const DamagedAdvice =
     "系统提示正在写入的文件系统已损坏，因此停止写入。请在电脑上备份并检查 SD 卡，"
     "再用 H2testw 或 F3 检测后再使用。";
 
+/// The same when what was just written came back damaged (DamagedData): the card gave back something other than what went on it.
+static const char* const DamagedDataAdvice =
+    "回读的数据与写入时不一致，已停止写入。请在电脑上备份并检查 SD 卡，"
+    "再用「+ 菜单 → 帮助 → 检查 SD 卡」或 H2testw / F3 检测后再使用。";
+
+/// What to do about either, by which it was.
+static const char* damageAdvice(const ToolError& e) { return dynamic_cast<const DamagedData*>(&e) ? DamagedDataAdvice : DamagedAdvice; }
+
+/// v43: A game file the PC was sharing but that has gone away. It fails only that game: the others in the
+/// queue still get their turn. These are the words remote.cpp uses when Stat/Read answers NotThere.
+static bool missingPcFile(const std::string& why) {
+    return why.find("（位于 PC 上）") != std::string::npos ||
+           why.find("（来自 PC）") != std::string::npos ||
+           why.find("已找不到该 PC") != std::string::npos ||
+           why.find("共享") != std::string::npos && why.find("停止共享") != std::string::npos;
+}
+
+/// How a job stopped by either is headed.
+static const char* damageTitle(bool data) { return data ? "已停止：回读数据损坏" : "已停止：文件系统损坏"; }
+
+
 // -------------------------------------------------------------------------------------------------------------------
 // Compressing and installing
 
@@ -1033,7 +1216,8 @@ bool App::consoleReadsWhatsMade(const std::vector<std::string>& keys) {
             return false;
         } catch (const ToolError& e) {
             logLine(e.what());
-            finishJob("未做任何改动", e.what(), saysFileSystemDamaged(e) ? DamagedAdvice : "");
+            finishJob("未做任何改动", e.what(), saysFileSystemDamaged(e) ? damageAdvice(e) : "");
+
             return false;
         }
     }
@@ -1060,7 +1244,7 @@ void App::compress(const std::vector<std::string>& keys) {
     if (!consoleReadsWhatsMade(keys))
         return;
 
-    bool stopped = false, damaged = false;
+    bool stopped = false, damaged = false, damagedData = false;
     std::string lowBattery;
     std::vector<std::string> installed;
     bool savedFile = false;
@@ -1100,6 +1284,10 @@ void App::compress(const std::vector<std::string>& keys) {
             // And one where the system says the card's file system is damaged, as it said to someone whose card was failing.
             if (const char* test = getenv("HBP_TEST_PROBLEM"); test && std::string(test) == "damaged")
                 throw ToolError("无法完成新副本写入（2002-4690）");
+            // And one where what was just written comes back different, as a failing card gives it back (DamagedData).
+            if (const char* test = getenv("HBP_TEST_PROBLEM"); test && std::string(test) == "damaged data")
+                throw DamagedData("What was written to the SD card doesn't read back the same. The card may be failing");
+
             compressOne(copy, result, leftOut);
             if (!leftOut && copy.tab != TabInstalled && copy.extracted.empty() && goesOnConsole(copy))
                 installed.push_back(copy.key);
@@ -1110,7 +1298,12 @@ void App::compress(const std::vector<std::string>& keys) {
             state = RowState::Failed;
             // A damaged file system stops the job here: going on to the next game would only write more to it.
             damaged = saysFileSystemDamaged(e);
-            result.message = damaged ? std::string(e.what()) + ". " + DamagedAdvice : withNextStep(e.what());
+            damagedData = dynamic_cast<const DamagedData*>(&e) != nullptr;
+            // v43: a PC file that vanished is this game's trouble only; say so plainly and go on to the next one.
+            if (!damaged && missingPcFile(e.what()))
+                result.message = withNextStep(std::string(e.what()) + "。该文件已不存在，已跳过，继续处理其余游戏");
+            else
+                result.message = damaged ? std::string(e.what()) + ". " + damageAdvice(e) : withNextStep(e.what());
             logLine(copy.name + ": " + result.message);
         } catch (const std::bad_alloc&) {
             state = RowState::Failed;
@@ -1145,24 +1338,46 @@ void App::compress(const std::vector<std::string>& keys) {
         bool partly = nowBytes >= 0 && nowBytes != copy.now;
         if (found) {
             found->state = stopped || leftOut ? RowState::Ready : state;
+            // Done, its failure is forgotten (below), and so is what a damaged DLC took. Stopped or left out, the failure is still remembered and
+            // comes back when the list is looked through again, so the mark stays for it.
+            if (found->state == RowState::Done)
+                found->lostTick = false;
             if (partly) {
                 found->now = nowBytes;
                 _listChanged = true;
             }
             // Done now, it isn't remembered as damaged any more.
-            if (state == RowState::Done && _cache.erase(cacheKey(*found) + OneFileFailure) > 0)
+            if (state == RowState::Done && _cache.erase(cacheKey(*found) + OneFileFailure) + _cache.erase(dlcFailureKeyLocked(*found)) > 0)
                 saveCacheSoonLocked();
             if (leftOut) {
                 judgeLocked(*found, convertOptions());
             } else if (state == RowState::Failed) {
                 found->message = result.message;
+                // A game that can't be done at all loses its tick. Anything else, such as a full or busy card, may go another way, so it stays
+                // ticked for X to try again. A damaged DLC that stops its game's file can be left out by turning Game and DLC in one file off,
+                // so what the game had on the list, rather than for doing just this game, is kept for that. A failure that may pass leaves an
+                // earlier mark as it is.
+                bool cant = cantBeUsed(result.message);
+                auto lent = _savedTicks.find(found->key);
+                if (cant) {
+                    found->lostTick = result.message.rfind("Its DLC", 0) == 0 && ((lent != _savedTicks.end() ? lent->second.first : found->ticked) || found->lostTick);
+                    found->ticked = false;
+                }
+                // A game still waiting for its first look when the list became the person's, which the job took, keeps the tick it failed
+                // with as theirs, as any game whose job failed on a list that's theirs does, whether or not that look came first.
+                if (found->yoursAfterLook) {
+                    found->yoursAfterLook = false;
+                    found->yours = true;
+                }
                 // Saved in one file with its DLC, or with the other DLC of a game that isn't there, a file found damaged would only be written
-                // and thrown away again each time this opens, so that's remembered. Trouble with the card, the room, memory or a PC may go
-                // another way next time.
+                // and thrown away again each time this opens, so that's remembered. So is the file of a DLC with none of its own, made with
+                // the setting off. Trouble with the card, the room, memory or a PC may go another way next time.
                 std::string plain = plainReason(result.message);
-                if (found->tab == TabFiles && !found->dlcFiles.empty() && _settings.dlcInGameFile && !goesOnConsole(copy) &&
+                bool oneFile = _settings.dlcInGameFile && !found->dlcFiles.empty();
+                bool dlcApart = !_settings.dlcInGameFile && !found->dlcWithoutFile.empty();
+                if (found->tab == TabFiles && (oneFile || dlcApart) && !goesOnConsole(copy) &&
                     (plain.rfind("A DLC is damaged", 0) == 0 || plain == "Damaged: dump or download it again.")) {
-                    _cache[cacheKey(*found) + OneFileFailure] = RememberedFailure + result.message;
+                    _cache[oneFile ? cacheKey(*found) + OneFileFailure : dlcFailureKeyLocked(*found)] = RememberedFailure + result.message;
                     saveCacheSoonLocked();
                 }
             } else if (state == RowState::Done && copy.tab == TabInstalled && !frees) {
@@ -1171,13 +1386,16 @@ void App::compress(const std::vector<std::string>& keys) {
                 found->state = RowState::Ready;
                 found->ticked = false;
                 found->byHand = true;
+                // Done by the job, it isn't ticked again when the ticks from before doing just this game are put back.
+                _savedTicks.erase(found->key);
                 found->notes.push_back("其压缩 NSP 已保存到 " + nspFolder() + "，可在「游戏文件」中安装");
+
             } else if (state == RowState::Done) {
                 found->ticked = false;
                 found->byHand = false;
                 found->belowMinimum.clear();
                 // Back to what the game came to before it was ever compressed, for a copy an older version made.
-                found->freed = frees ? result.before - result.after + (copy.hasEstimate && copy.estimate.olderCopy ? copy.estimate.freedBytes : 0) : 0;
+                found->freed = frees ? result.before - result.after + (copy.hasEstimate ? copy.estimate.freedBytes : 0) : 0;
             }
             // Its game files are judged by how it's installed, which may just have changed: a compressed one is done once the game is
             // installed compressed, and stayed ticked to be installed until the app was opened again.
@@ -1192,7 +1410,7 @@ void App::compress(const std::vector<std::string>& keys) {
             if (leftOut)
                 result.outcome = "已跳过";
             else if (state == RowState::Done)
-                result.outcome = frees || goesOnConsole(copy) ? format("现在 %s", formatSize(result.after).c_str()) : format("已保存为 %s", formatSize(result.after).c_str());
+                result.outcome = frees || goesOnConsole(copy) ? format("占用 %s", formatSize(result.after).c_str()) : format("已保存为 %s", formatSize(result.after).c_str());
             else
                 result.outcome = partly ? "部分完成" : "未改动";
             _results.push_back(result);
@@ -1242,7 +1460,9 @@ void App::compress(const std::vector<std::string>& keys) {
         updateFreeSpace();
     } catch (const ToolError&) {
     }
-    finishJob(damaged ? "已停止：文件系统损坏" : stopped ? "已停止" : anyFailed ? "已完成，但有问题" : "已完成", detail);
+    // v43: restore v26 wording — a failed game is "已完成，但有问题", not a whole-job "已停止".
+    finishJob(damaged ? damageTitle(damagedData) : stopped ? "已停止" : anyFailed ? "已完成，但有问题" : "已完成", detail);
+
 }
 
 /// How it went, in a sentence.
@@ -1309,12 +1529,9 @@ void App::compressOne(const Row& row, ResultLine& result, bool& leftOut) {
         options.holdInMemory = std::max<i64>(options.holdInMemory - std::min(row.solidBytes, solidMemory()), 0);
     checkStop();
 
-    // Installing something that's already compressed only takes copying it across. What's installed already, made by an older version, can
-    // come out smaller made again.
+    // Installing something that's already compressed only takes copying it across.
     if (row.tab != TabInstalled && goesOnConsole(row))
         options.keepCompressed = true;
-    if (row.tab == TabInstalled)
-        options.improveOlderCopies = true;
 
     // A title nobody has analyzed yet gets its answer now, so the time doesn't go on one that gains too little.
     SizeEstimate estimate = row.estimate;
@@ -1339,9 +1556,16 @@ void App::compressOne(const Row& row, ResultLine& result, bool& leftOut) {
         result.message = why;
         return;
     }
-    // Asking for it to be installed is asking for it to be installed, whatever it would gain. One a first look can't vouch for is read in full
-    // first, and one ticked by hand is done whatever it saves.
-    if (!row.byHand && !_installNow) {
+    // Asking for it to be installed is asking for it to be installed, whatever it would gain. One its developer or another tool compressed is
+    // made again only when it's ticked by hand, whoever's list it's on, as its updates would then need the original game. It's never ticked by
+    // itself, but an installed game is only known to be one once it's analyzed.
+    if (!row.byHand && !_installNow && options.compress && !options.keepCompressed && estimate.byMakers && !estimate.alreadyCompressed) {
+        leftOut = true;
+        result.message = UpdatesNeedOriginal;
+        return;
+    }
+    // One a first look can't vouch for is read in full first, and one whose tick is the person's is done whatever it saves.
+    if (!row.chosen() && !_installNow) {
         Row judged = row;
         // As it was on the list. Marked as being worked on, a compressed game file didn't count as compressed, and so not as one to install:
         // every ticked one was left out as already compressed.
@@ -1426,6 +1650,8 @@ void App::compressInstalled(const Row& row, const SizeEstimate& estimate, const 
     // A title at a time, reading the console afresh each time, as the last one will have changed what's there.
     Replacer replacing = replacer();
     std::set<u64> done;
+    // Whether the game stays as it is, from what it was before anything was replaced, as its estimate had it.
+    bool gameKept = false, judged = false;
     while (true) {
         auto loaded = loadGame(row.application);
         // The list may have been put together before it was known which game this app runs through, or which is open.
@@ -1440,9 +1666,13 @@ void App::compressInstalled(const Row& row, const SizeEstimate& estimate, const 
         }
         if (!job)
             break;
+        for (auto& candidate : loaded->set->jobs)
+            gameKept = gameKept || (!judged && candidate.isBaseGame() && staysAsItIs(candidate, options, false, false));
+        judged = true;
         done.insert(job->main->meta.titleId);
-        // A DLC compressing wouldn't change, as it's only a few bytes or compressed already, stays as it is rather than be swapped for the same.
-        if (!job->isBaseGame() && isAlreadyCompressed(*job, options))
+        // A DLC compressing wouldn't change, as it's only a few bytes, or compressed already beside a game that stays as it is, or this tool
+        // compressed it, stays as it is rather than be swapped for the same. A DLC installed without its game is never compressed (rowFor).
+        if (!job->isBaseGame() && (staysAsItIs(*job, options, gameKept, false) || ownDlcStays(*job, options)))
             continue;
         replacing.run(loaded->game, *job, options, _keyset);
     }
@@ -1454,10 +1684,10 @@ void App::compressInstalled(const Row& row, const SizeEstimate& estimate, const 
     if (Row* found = findLocked(row.key)) {
         applyContents(*found, now);
         found->estimate = SizeEstimate{result.after, result.after, 0, 0, 0, options.compress};
+        found->estimate.wasCompressed = options.compress;
         // What compressing it has freed, which the copy goes on saying for as long as it's installed: what this freed, and for a copy an older
         // version made, what that had freed already, so it goes back to what the game came to before it was ever compressed.
-        i64 before = estimate.olderCopy ? estimate.freedBytes : 0;
-        found->estimate.freedBytes = options.compress ? std::max<i64>(result.before - result.after + before, 0) : 0;
+        found->estimate.freedBytes = options.compress ? std::max<i64>(result.before - result.after + estimate.freedBytes, 0) : 0;
         found->hasEstimate = true;
         rememberEstimateLocked(*found);
         _listChanged = true;
@@ -1495,7 +1725,7 @@ void App::compressFiles(const Row& row, const SizeEstimate& estimate, const Conv
     if (installing)
         needRoom(installTarget(), estimate.outputBytes, besideIt ? copy : 0);
     else
-        needRoomIn(folder, estimate.outputBytes + estimate.marginBytes, besideIt ? copy : 0);
+        needRoomIn(folder, savingNeeds(row, estimate), besideIt ? copy : 0);
     if (copy > 0 && !besideIt)
         needRoom(Storage::Sd, 0, copy);
     if (!installing) {
@@ -1521,8 +1751,11 @@ void App::saveNsps(const std::vector<const TitleJob*>& jobs, const TitleSet& set
                    bool remake, const std::vector<u64>& needFile, ResultLine& result) {
     auto gameAt = std::find_if(jobs.begin(), jobs.end(), [](const TitleJob* job) { return job->isBaseGame(); });
     const TitleJob* game = gameAt == jobs.end() ? nullptr : *gameAt;
+    // As its estimate had it (staysAsItIs): the game's copy stays when making it again gains nothing, or it's only made again to give a DLC a
+    // file of its own, and its DLC go with it then. So do DLC one file holds together.
+    bool gameKept = game && (staysAsItIs(*game, options, false, false) || !needFile.empty()), held = !game && heldTogether(jobs, options);
     auto asItWas = [&](const TitleJob* job) {
-        return leaveCompressed && !remake && isAlreadyCompressed(*job, options) &&
+        return leaveCompressed && !remake && (job == game ? gameKept : staysAsItIs(*job, options, gameKept, held)) &&
                std::find(needFile.begin(), needFile.end(), job->main->meta.titleId) == needFile.end();
     };
     bool gameMade = game && !asItWas(game);
@@ -1582,7 +1815,7 @@ void App::saveNsps(const std::vector<const TitleJob*>& jobs, const TitleSet& set
             contents += (int)title->contents.size();
             bytes += title->inputBytes;
         }
-        std::string path = freeOutputPath(folder, outputFileName(*titles[0], set, options));
+        std::string path = freeOutputPath(folder, outputFileName(*titles[0], set, options, (int)titles.size() - 1));
         NspOutput nsp(path, contents, sizeHintFor(estimate, bytes), false, (int)titles.size());
         // v23：每个标题各用独立的 TitleConverter，与 PC 端 RunMerged 一致。更新映射、副本标记
         // 与 NCA 写出状态都不跨标题复用，避免 DLC 带上本体的内容记录或压缩表。
@@ -1608,8 +1841,51 @@ void App::saveNsps(const std::vector<const TitleJob*>& jobs, const TitleSet& set
     }
 }
 
+/// For the games with an update in the files a job installed, the newest version the console has installed, on the SD card or in its own
+/// storage, read as the files are decided on. That's the update's, or the game's own where this app made one copy of the game with its
+/// update. A game gone since, one played from its game card, or one with only its DLC installed has none there, and a part the console
+/// won't answer about isn't counted, so the file stays.
+std::map<u64, u32> App::updatesOnConsole(const std::vector<std::string>& installed) {
+    if (!_console)
+        return {};
+    std::set<u64> games;
+    {
+        sys::Lock lock(_mutex);
+        for (auto& row : _rows) {
+            if (std::find(installed.begin(), installed.end(), row.key) == installed.end())
+                continue;
+            std::vector<std::string> files{row.mainFile, row.updateFile};
+            files.insert(files.end(), row.dlcFiles.begin(), row.dlcFiles.end());
+            for (auto& path : files) {
+                auto known = _fileIndex.find(path);
+                if (known == _fileIndex.end())
+                    continue;
+                for (auto& title : known->second.titles) {
+                    if (title.type == Cnmt::MetaPatch)
+                        games.insert(title.linked);
+                }
+            }
+        }
+    }
+    // Read outside the lock, as the console can take its time.
+    std::map<u64, u32> updates;
+    for (u64 game : games) {
+        try {
+            for (auto& meta : _console->describe(game).metas) {
+                // A base marked Compacted is cut down and won't start without its update, so it doesn't stand in for that update.
+                bool gameOrUpdate = meta.key.type == Cnmt::MetaPatch || (meta.key.type == Cnmt::MetaApplication && !(meta.attributes & Cnmt::AttributeCompacted));
+                if (gameOrUpdate && (meta.storage == Storage::Sd || meta.storage == Storage::Nand))
+                    updates[game] = std::max(updates[game], meta.key.version);
+            }
+        } catch (const ToolError& e) {
+            logLine(format("Files holding updates for %016llx stay, as the console didn't say what's installed: %s", (unsigned long long)game, e.what()));
+        }
+    }
+    return updates;
+}
+
 /// The files a job installed everything in, which can go: one with anything in it not installed yet stays.
-std::set<std::string> App::installedFilesLocked(const std::vector<std::string>& installed, bool say) {
+std::set<std::string> App::installedFilesLocked(const std::vector<std::string>& installed, bool say, const std::map<u64, u32>& updates) {
     std::set<std::string> paths;
     std::vector<const Row*> done;
     std::set<std::string> candidates;
@@ -1622,8 +1898,9 @@ std::set<std::string> App::installedFilesLocked(const std::vector<std::string>& 
             candidates.insert(row.updateFile);
         candidates.insert(row.dlcFiles.begin(), row.dlcFiles.end());
     }
+    // A file can hold the updates of several games, and each is only installed with its own game.
     auto covers = [](const Row* row, const std::string& path, const IndexedTitle& title) {
-        if ((row->mainFile == path && row->titleId == title.id) || (row->updateFile == path && title.type == Cnmt::MetaPatch))
+        if (row->mainFile == path && row->titleId == title.id)
             return true;
         for (size_t i = 0; i < row->dlcFiles.size(); i++) {
             if (row->dlcFiles[i] == path && row->dlcIds[i] == title.id)
@@ -1631,10 +1908,15 @@ std::set<std::string> App::installedFilesLocked(const std::vector<std::string>& 
         }
         return false;
     };
+    // An update is in once the console has its game's update at its version or newer, whoever installed it.
+    auto updateIn = [&](const IndexedTitle& title) {
+        auto on = updates.find(title.linked);
+        return on != updates.end() && on->second >= title.version;
+    };
     for (auto& path : candidates) {
         auto known = _fileIndex.find(path);
         bool allDone = known != _fileIndex.end() && std::all_of(known->second.titles.begin(), known->second.titles.end(), [&](const IndexedTitle& title) {
-            return std::any_of(done.begin(), done.end(), [&](const Row* row) { return covers(row, path, title); });
+            return title.type == Cnmt::MetaPatch ? updateIn(title) : std::any_of(done.begin(), done.end(), [&](const Row* row) { return covers(row, path, title); });
         });
         if (allDone)
             paths.insert(path);
@@ -1649,10 +1931,11 @@ void App::deleteInstalledFiles(const std::vector<std::string>& installed, std::s
     // A file that's still open can't be deleted.
     closeOpenJob();
 
+    std::map<u64, u32> updates = updatesOnConsole(installed);
     std::set<std::string> paths;
     {
         sys::Lock lock(_mutex);
-        paths = installedFilesLocked(installed, true);
+        paths = installedFilesLocked(installed, true, updates);
         for (auto& row : _rows) {
             if (row.tab == TabFiles && row.extracted.empty())
                 row.ready = false;
@@ -1661,15 +1944,48 @@ void App::deleteInstalledFiles(const std::vector<std::string>& installed, std::s
     forgetFileScan();
 
     int deleted = 0;
+    std::set<std::string> gone;
     for (auto& path : paths) {
         if (sys::removeFile(path)) {
             deleted++;
-            logLine("已删除 " + path);
+            gone.insert(path);
+            logLine("Deleted " + path);
+
         } else {
             logLine("无法删除 " + path);
         }
     }
     sys::commit(nspFolder());
+    // Deleted as the person asked, a game whose files are all gone is off Game files, as one they delete is (remove), rather than off it for now.
+    {
+        sys::Lock lock(_mutex);
+        auto allGone = [&](const Row& row) {
+            if (row.tab != TabFiles || !row.extracted.empty())
+                return false;
+            std::vector<std::string> files{row.mainFile, row.updateFile};
+            files.insert(files.end(), row.dlcFiles.begin(), row.dlcFiles.end());
+            bool any = false;
+            for (auto& file : files) {
+                if (file.empty())
+                    continue;
+                if (!gone.count(file))
+                    return false;
+                any = true;
+            }
+            return any;
+        };
+        // So is a game this job installed whose own file is gone, or that was only an update, though a file of it stays for another game's sake.
+        auto installedHere = [&](const Row& row) {
+            return row.tab == TabFiles && row.extracted.empty() && std::find(installed.begin(), installed.end(), row.key) != installed.end() &&
+                   (row.mainFile.empty() || gone.count(row.mainFile) > 0);
+        };
+        _rows.erase(std::remove_if(_rows.begin(), _rows.end(), [&](const Row& row) { return allGone(row) || installedHere(row); }), _rows.end());
+        for (auto& path : gone)
+            _fileIndex.erase(path);
+        _fileIndexChanged = _fileIndexChanged || !gone.empty();
+        _listChanged = true;
+        _dirty = true;
+    }
     if (deleted > 0)
         detail += deleted == 1 ? " 已删除 1 个文件。" : format(" 已删除 %d 个文件。", deleted);
 }
@@ -1684,10 +2000,19 @@ void App::offerToDeleteInstalled() {
         installed.swap(_installedKept);
         if (installed.empty() || _settings.deleteInstalled || _settings.deleteAsked)
             return;
-        for (auto& path : installedFilesLocked(installed, false)) {
+    }
+    std::map<u64, u32> updates = updatesOnConsole(installed);
+    // The original game's file of a game just made one with its update, which a later update may need, as the question before the job said.
+    bool original = false;
+    {
+        sys::Lock lock(_mutex);
+        for (auto& path : installedFilesLocked(installed, false, updates)) {
             if (!remote::isRemote(path))
                 paths.insert(path);
         }
+        for (auto& row : _rows)
+            original = original || (row.hasUpdate && !row.overInstalled && !row.mainFile.empty() && paths.count(row.mainFile) > 0 &&
+                                    std::find(installed.begin(), installed.end(), row.key) != installed.end());
     }
     _settings.deleteAsked = true;
     saveSettings();
@@ -1699,9 +2024,11 @@ void App::offerToDeleteInstalled() {
     bool one = paths.size() == 1;
     auto dialog = std::make_unique<Dialog>();
     dialog->title = one ? "删除已安装的文件？" : format("删除这 %d 个已安装文件？", (int)paths.size());
-    dialog->paragraphs.push_back(format("%s %s，现已安装 %s，删除%s可释放这部分空间。", one ? "It takes" : "They take", formatSize(bytes).c_str(),
-                                        one ? "对应游戏为" : "对应游戏为", one ? "it" : "them"));
+    dialog->paragraphs.push_back(format("%s %s，删除后可释放这部分空间。", one ? "对应游戏占用" : "对应游戏共占用", formatSize(bytes).c_str()));
+    if (original)
+        dialog->paragraphs.push_back("后续更新可能需要原始游戏，请保留其文件。");
     dialog->paragraphs.push_back("文件安装完成后，可在设置中让它自动执行。");
+
     auto remove = [this, installed](bool always) {
         if (always) {
             _settings.deleteInstalled = true;
@@ -1741,9 +2068,10 @@ App::ResultLine App::resultFor(const Row& row) {
 }
 
 /// Each game in turn, for what doesn't need anything more than doing something to it and saying how that went.
-void App::workThrough(const std::vector<std::string>& keys, const char* whenItFails, const std::function<void(const Row&, ResultLine&)>& work, const std::function<std::string(int, double)>& summary) {
+void App::workThrough(const std::vector<std::string>& keys, const char* whenItFails, const std::function<void(const Row&, ResultLine&)>& work,
+                      const std::function<std::string(int, double)>& summary, bool writesALot) {
     double started = sys::now();
-    bool stopped = false, damaged = false;
+    bool stopped = false, damaged = false, damagedData = false;
     int failed = 0;
     std::string lowBattery;
     for (auto& key : keys) {
@@ -1751,7 +2079,7 @@ void App::workThrough(const std::vector<std::string>& keys, const char* whenItFa
             stopped = true;
             break;
         }
-        lowBattery = batteryTooLow();
+        lowBattery = writesALot ? batteryTooLow() : std::string();
         if (!lowBattery.empty()) {
             logLine(lowBattery);
             stopped = true;
@@ -1783,7 +2111,12 @@ void App::workThrough(const std::vector<std::string>& keys, const char* whenItFa
         } catch (const ToolError& e) {
             // A damaged file system stops it here, as going on would only write more to it.
             damaged = saysFileSystemDamaged(e);
-            fail(damaged ? std::string(e.what()) + ". " + DamagedAdvice : std::string(e.what()));
+            damagedData = dynamic_cast<const DamagedData*>(&e) != nullptr;
+            // v43: a missing PC file is one game's failure, never a reason to stop the whole queue.
+            std::string why = e.what();
+            if (!damaged && missingPcFile(why))
+                why += "。该文件已不存在，已跳过，继续处理其余游戏";
+            fail(damaged ? why + ". " + damageAdvice(e) : why);
         } catch (const std::bad_alloc&) {
             if (std::string note = memoryNote(); !note.empty())
                 logLine(note);
@@ -1798,7 +2131,9 @@ void App::workThrough(const std::vector<std::string>& keys, const char* whenItFa
         endGameLocked();
     }
     std::string detail = summary(failed, sys::now() - started);
-    finishJob(damaged ? "已停止：文件系统损坏" : stopped ? "已停止" : failed > 0 ? "已完成，但有问题" : "已完成",
+    // v43: restore v26 wording, same as above.
+    finishJob(damaged ? damageTitle(damagedData) : stopped ? "已停止" : failed > 0 ? "已完成，但有问题" : "已完成",
+
               lowBattery.empty() ? detail : lowBattery + " " + detail);
 }
 
@@ -1827,8 +2162,11 @@ void App::extract(const std::vector<std::string>& keys) {
         if (!sys::isDirectory(output))
             throw ToolError("文件夹 " + output + " 无法访问。如果在 USB 盘上，请确认已插好。");
         i64 free = sys::freeSpace(output);
-        if (free < row.now + RoomToSpare)
-            throw ToolError(format("至少需要 %s 可用空间（%s），当前只有 %s", formatSize(row.now + RoomToSpare).c_str(), output.c_str(), formatSize(free).c_str()));
+        i64 total = cardSizeFor(output), keep = roomToKeepOn(total);
+        if (free < row.now + keep)
+            throw ToolError(format("至少需要 %s 可用空间（%s），当前只有 %s", formatSize(row.now + keep).c_str(), output.c_str(), formatSize(free).c_str(),
+                                   keptSaid(keep, total).c_str()));
+
         i64 bytes = 0;
         forEachTitle(row, [&](const TitleJob& job, const TitleSet& set) {
             // There's no use in doing it again over what's there, and half a game left behind would look like a whole one on the list.
@@ -1846,7 +2184,15 @@ void App::extract(const std::vector<std::string>& keys) {
         });
         result.outcome = format("已解包 %s", formatSize(bytes).c_str());
         result.after = bytes;
-    }, [&](int, double seconds) { return format("已解包到 %s，用时 %s。", output.c_str(), formatElapsed(seconds).c_str()); });
+        // Done by the job, the folder it's made comes onto Game files unticked, and isn't ticked by itself.
+        Row folder;
+        folder.tab = TabFiles;
+        folder.application = row.application;
+        folder.extracted = output;
+        sys::Lock lock(_mutex);
+        _heldTicks[gameOf(folder)] = HeldTick{false, true, false, false, false};
+    }, [&](int, double seconds) { return format("已解包到 %s，用时 %s。", output.c_str(), formatElapsed(seconds).c_str()); }, true);
+
     closeOpenJob();
     forgetFileScan();
 }
@@ -1862,6 +2208,165 @@ void App::check(const std::vector<std::string>& keys) {
         return format("%s，用时 %s。", what.c_str(), formatElapsed(seconds).c_str());
     });
     closeOpenJob();
+}
+
+std::vector<std::pair<std::string, std::string>> App::renamePlan(const std::vector<std::string>& keys) {
+    sys::Lock lock(_mutex);
+    return renamePlanLocked(keys);
+}
+
+std::string App::copyNameLocked(const Row& row) {
+    // A PC's files are the PC's to rename, an extracted game is a folder, and a game card's game isn't a file.
+    if (row.tab != TabFiles || !row.extracted.empty() || row.overInstalled || row.mainFile.empty() || remote::isRemote(row.mainFile) || isCardPath(row.mainFile))
+        return {};
+    // File names gives NSPs' names, and an XCI, NSZ or XCZ renamed to one would say it's something it isn't.
+    if (!endsWithNoCase(row.mainFile, ".nsp"))
+        return {};
+    auto file = _fileIndex.find(row.mainFile);
+    if (file == _fileIndex.end())
+        return {};
+    const IndexedTitle* game = nullptr;
+    int dlc = 0;
+    for (auto& title : file->second.titles) {
+        if (title.type == Cnmt::MetaApplication && title.id == row.titleId)
+            game = &title;
+        dlc += title.type == Cnmt::MetaAddOnContent && title.linked == row.titleId ? 1 : 0;
+    }
+    // This app's copy, by its headers or its mark, whatever it's called. An original keeps its name, and so does a game with no name. Only a copy
+    // made compressing has a mark, so it was named with [LZ4] whatever compressing is set to now.
+    if (!game || game->name.empty() || !(game->madeHere || game->mark.originalBytes > 0))
+        return {};
+    std::string name = fileNameForGame(game->name, game->id, game->version, dlc, true,
+                                       NameParts{_settings.nameId, _settings.nameVersion, _settings.nameDlc, _settings.nameLz4, _settings.nameReadable}, game->displayVersion);
+    return name == ".nsp" ? std::string() : name;
+}
+
+std::vector<std::pair<std::string, std::string>> App::renamePlanLocked(const std::vector<std::string>& keys) {
+    std::vector<std::pair<std::string, std::string>> plan;
+    for (auto& key : keys) {
+        const Row* row = findLocked(key);
+        std::string name = row ? copyNameLocked(*row) : std::string();
+        if (name.empty())
+            continue;
+        // A name another file in the folder has, in whatever letters, as the card goes by names whatever their letters, goes on to " (2)" and on,
+        // as far as what's known of the files says. A copy called so already keeps its name. Renaming asks the card itself.
+        std::string folder = row->mainFile.substr(0, row->mainFile.find_last_of('/')), inFolder = folder + "/", stem = withoutExtension(name), to;
+        auto known = [&](const std::string& path) {
+            for (auto it = _fileIndex.lower_bound(inFolder); it != _fileIndex.end() && it->first.compare(0, inFolder.size(), inFolder) == 0; ++it) {
+                if (equalsNoCase(it->first, path))
+                    return true;
+            }
+            return false;
+        };
+        for (int copy = 1; copy <= 999 && to.empty(); copy++) {
+            std::string candidate = joinPath(folder, copy == 1 ? name : format("%s (%d).nsp", stem.c_str(), copy));
+            if (equalsNoCase(candidate, row->mainFile))
+                break;
+            if (!known(candidate))
+                to = candidate;
+        }
+        if (!to.empty())
+            plan.emplace_back(row->mainFile, to);
+    }
+    return plan;
+}
+
+/// Gives this app's copies the names File names gives them, each in its own folder (renamePlan). A name the card has a file of goes on to
+/// " (2)" and on, as a saved file does, and that file is left as it is. What the card turns down, or won't say about, keeps its old name. The
+/// list follows the new names, with what's known of each.
+void App::rename(const std::vector<std::string>& keys) {
+    bool renamed = false;
+    workThrough(keys, "未重命名", [&](const Row& row, ResultLine& result) {
+        std::string name;
+        {
+            sys::Lock lock(_mutex);
+            name = copyNameLocked(row);
+        }
+        if (name.empty()) {
+            result.outcome = "名称已一致";
+            return;
+        }
+        sink().progress("正在重命名", 0, 1, 0);
+        // A file that's open can't be renamed.
+        closeOpenJob();
+        // The name File names gives it when the card says no file has it, in whatever letters, or with " (2)" and on, as a saved file is, and a
+        // copy called so already keeps its name. What the card turns down, or won't say about, keeps its old name: that's for a moment, and what
+        // the card said goes in the log.
+        const std::string& from = row.mainFile;
+        std::string folder = from.substr(0, from.find_last_of('/')), stem = withoutExtension(name), to;
+        for (int copy = 1; copy <= 999 && to.empty(); copy++) {
+            std::string candidate = joinPath(folder, copy == 1 ? name : format("%s (%d).nsp", stem.c_str(), copy));
+            if (equalsNoCase(candidate, from))
+                break;
+            sys::Presence there = sys::presence(candidate);
+            if (there == sys::Presence::CantTell) {
+                logLine(row.name + ": the card wouldn't say whether " + candidate + " is there already");
+                throw ToolError("SD 卡正忙，请重试。");
+            }
+            if (there == sys::Presence::Missing)
+                to = candidate;
+        }
+        if (to.empty()) {
+            result.outcome = "名称已一致";
+            return;
+        }
+        try {
+            // For the tests, the system saying the card's file system is damaged, as it does on a failing card.
+            if (const char* test = getenv("HBP_TEST_PROBLEM"); test && std::string(test) == "damaged rename")
+                throw DamagedFileSystem("无法重命名 '" + from + "' (2002-4690)");
+            sys::renameFile(from, to);
+        } catch (const ToolError& e) {
+            // A damaged file system goes on as it is, as it stops the job with what to do about it (workThrough).
+            if (saysFileSystemDamaged(e))
+                throw;
+            // What came of it says why in a few plain words, as "The SD card was busy. Try again." for a refusal, and the card's own words go in
+            // the log. What has no plain words is said as it is.
+            std::string why = e.what(), plain = plainReason(why);
+            logLine(row.name + ": " + why);
+            throw ToolError(plain.rfind("发生错误", 0) == 0 ? why : plain);
+        }
+        logLine("Renamed " + from + " to " + fileNameOf(to));
+        result.outcome = "Renamed";
+        renamed = true;
+        sys::Lock lock(_mutex);
+        auto entry = _fileIndex.find(from);
+        if (entry != _fileIndex.end()) {
+            IndexedFile moved = std::move(entry->second);
+            _fileIndex.erase(entry);
+            _fileIndex[to] = std::move(moved);
+            _fileIndexChanged = true;
+        }
+        std::replace(_listedPaths.begin(), _listedPaths.end(), from, to);
+        for (auto& each : _rows) {
+            if (each.tab != TabFiles)
+                continue;
+            if (each.mainFile == from) {
+                // Its key is where its file is, and what's known of it goes with it, ticks and answers too.
+                std::string before = cacheKey(each);
+                each.key = to + each.key.substr(from.size());
+                each.mainFile = to;
+                // Its one file found damaged too, or it would be written and thrown away again.
+                for (const char* what : {"", OneFileFailure}) {
+                    auto answer = _cache.find(before + what);
+                    if (answer != _cache.end()) {
+                        std::string kept = answer->second;
+                        _cache.erase(answer);
+                        _cache[cacheKey(each) + what] = kept;
+                        saveCacheSoonLocked();
+                    }
+                }
+            }
+            if (each.updateFile == from)
+                each.updateFile = to;
+            std::replace(each.dlcFiles.begin(), each.dlcFiles.end(), from, to);
+        }
+        _dirty = true;
+    }, [&](int failed, double seconds) { return failed == 0 ? format("用时 %s。", formatElapsed(seconds).c_str()) : failed == 1 ? std::string("其中一个仍保留旧名称。") : format("其中 %d 个保留了原文件名。", failed); });
+    forgetFileScan();
+    if (renamed) {
+        saveList();
+        saveFileIndex();
+    }
 }
 
 /// Takes a game off the console, or its files off wherever they are. What people have played stays: saves aren't part of a game.
@@ -1920,6 +2425,8 @@ void App::remove(const std::vector<std::string>& keys) {
         _rows.erase(std::remove_if(_rows.begin(), _rows.end(), [&](const Row& r) { return std::find(removed.begin(), removed.end(), r.key) != removed.end(); }), _rows.end());
         if (!uninstalled.empty())
             installedGoneLocked(uninstalled);
+        // Game files are looked through again, which says whether another copy of a game takes its place.
+        handBackIfEmptyLocked(TabInstalled);
         for (auto& path : paths) {
             _fileIndex.erase(path);
             _fileIndexChanged = true;
@@ -1954,8 +2461,8 @@ void App::uninstall(const Row& row) {
 /// record as it was or as it's meant to be, as the console writes it whole.
 void App::fixMarks(const std::vector<std::string>& keys) {
     std::vector<std::string> looked;
-    workThrough(keys, "Not fixed", [&](const Row& row, ResultLine& result) {
-        sink().progress("Fixing it", 0, 1, 0);
+    workThrough(keys, "未修复", [&](const Row& row, ResultLine& result) {
+        sink().progress("正在修复", 0, 1, 0);
         InstalledGame game = _console->describe(row.application);
         if (!game.blocked.empty())
             throw ToolError(game.blocked);
@@ -2021,6 +2528,217 @@ void App::fixMarks(const std::vector<std::string>& keys) {
             logLine(format("%016llx can't be read: %s", (unsigned long long)application, e.what()));
         }
     }
+}
+
+/// The check's pieces. The tests make them small, as a pretend card's files are real ones on the PC.
+CardCheckSizes app::cardCheckSizes() {
+    CardCheckSizes sizes;
+    if (const char* test = getenv("HBP_TEST_CARD_FILE"); test && *test) {
+        sizes.file = atoll(test);
+        sizes.block = std::max<i64>(sizes.file / 16, 4096);
+        sizes.keep = sizes.file / 4;
+    }
+    return sizes;
+}
+
+std::string App::cardCheckFolder() { return _platform.dataFolder() + "/card check"; }
+
+/// What's free on the SD card and how big it is, where this app keeps its things. The tests say what a pretend card has.
+i64 App::cardCheckFree() {
+    if (const char* test = getenv("HBP_TEST_CARD_FREE"); test && *test)
+        return atoll(test);
+    return sys::freeSpace(_platform.dataFolder());
+}
+
+i64 App::cardCheckTotal() {
+    if (const char* test = getenv("HBP_TEST_CARD_TOTAL"); test && *test)
+        return atoll(test);
+    return sys::totalSpace(_platform.dataFolder());
+}
+
+void App::clearCardCheckLeftovers() {
+    std::string folder = cardCheckFolder();
+    // A turned-down answer never means it's missing: what can't be told about is left for next time.
+    if (sys::folderPresence(folder) != sys::Presence::There)
+        return;
+    bool gone = sys::removeTree(folder);
+    logLine(gone ? "已删除卡检查遗留的测试文件" : "暂时无法删除卡检查遗留的全部测试文件");
+}
+
+void App::startCardCheck(i64 free, i64 total) {
+    if (_workerRunning && _jobKind != JobKind::Scanning) {
+        showMessage("工作完成后", "当前任务完成后即可检查 SD 卡。");
+        return;
+    }
+    // Read again, as the question may have been open a while.
+    free = cardCheckFree();
+    total = cardCheckTotal();
+    if (free < 0 || planCardCheck(free, cardCheckSizes()).files == 0) {
+        showMessage("可用空间不足，无法检查", "请释放一些空间后重试。");
+        return;
+    }
+    // A list being looked through gives way, and picks up again afterwards.
+    quietenWorker();
+    {
+        sys::Lock lock(_mutex);
+        _results.clear();
+        _resultsEmptyTitle = "卡上没有留下任何文件";
+        _jobKeys.clear();
+        _jobCount = 1;
+        _jobIndex = 1;
+        _jobFreed = 0;
+        _jobSteps = {StepWriteTest, StepReadTest, StepDeleteTest};
+        _jobStep = 0;
+        _jobTitle = "SD 卡";
+        _jobDetail = total > 0 ? format("%s，可用 %s", formatSize(total).c_str(), formatSize(free).c_str()) : format("可用 %s", formatSize(free).c_str());
+        _jobIcon = nullptr;
+        _jobTile = Color{};
+    }
+    _screen = Screen::Job;
+    runInBackground(JobKind::CardCheck, [this, free, total] { checkTheCard(free, total); });
+}
+
+void App::checkTheCard(i64 free, i64 total) {
+    std::string folder = cardCheckFolder();
+    auto stopAsked = [this] { return _sink->stop.load(); };
+    double started = sys::now();
+    logLine(format("Checking the SD card: %s, %s free", formatSize(total).c_str(), formatSize(free).c_str()));
+    CardCheckResult result;
+    try {
+        sys::removeTree(folder);
+        sys::makeDirectories(folder);
+        CardCheckOnCard files(folder, stopAsked);
+        u64 seed = 0;
+        sys::randomBytes(&seed, sizeof seed);
+        auto progress = [this](int phase, i64 done, i64 all) {
+            {
+                sys::Lock lock(_mutex);
+                _jobStep = phase - 1;
+            }
+            sink().progress(phase == 1 ? "正在写入测试文件" : "正在回读", done, all, 0);
+        };
+        result = checkCard(files, free, std::max<i64>(total - free, 0), seed, stopAsked, progress, [] { return sys::now(); }, cardCheckSizes());
+    } catch (const ToolError& e) {
+        result.kind = refusedBySystem(e.what()) ? CardCheckResult::Kind::Refused : CardCheckResult::Kind::StoppedTakingWrites;
+        result.detail = e.what();
+    }
+
+    // Every test file goes, whatever happened. One the system won't say is gone is asked about again, and what's still there goes next time.
+    {
+        sys::Lock lock(_mutex);
+        _jobStep = 2;
+    }
+    sink().progress("正在删除", 0, 1, 0);
+    bool left = true;
+    for (int tries = 0; tries < 10 && left && !(tries > 0 && _closing); tries++) {
+        if (tries > 0)
+            sys::sleepMs(1000);
+        try {
+            sys::removeTree(folder);
+        } catch (const ToolError&) {
+        }
+        left = sys::folderPresence(folder) != sys::Presence::Missing;
+    }
+    sink().progress("正在删除", 1, 1, 0);
+
+    auto speed = [](double rate) { return format("%.0f MB/s", rate / (1 << 20)); };
+    logLine(format("Card check: %s; writes %s, reads %s, %s%s", result.detail.c_str(), speed(result.writeRate).c_str(), speed(result.readRate).c_str(),
+                   formatElapsed(sys::now() - started).c_str(), left ? "; some test files couldn't be deleted yet" : ""));
+    std::string title, detail, advice;
+    std::string speeds = result.writeRate > 0 && result.readRate > 0 ? format(" 写入 %s，读取 %s。", speed(result.writeRate).c_str(), speed(result.readRate).c_str()) : "";
+    i64 used = std::max<i64>(total - free, 0);
+    switch (result.kind) {
+        case CardCheckResult::Kind::Good:
+            title = "SD 卡正常";
+            detail = "容量与标称一致。" + speeds;
+            break;
+        case CardCheckResult::Kind::Fake:
+            title = "假卡";
+            if (result.realBytes < (1 << 20))
+                detail = total > 0 ? format("实际容量几乎为零，并非 %s。", formatSize(total).c_str()) : std::string("实际容量几乎为零。");
+            else
+                detail = total > 0 ? format("实际容量约 %s，并非 %s。", formatSize(result.realBytes).c_str(), formatSize(total).c_str())
+                                   : format("实际容量约 %s。", formatSize(result.realBytes).c_str());
+            advice = "请把卡内文件复制到电脑并停止使用。";
+            break;
+        case CardCheckResult::Kind::Failing:
+            title = "部分扇区读写失败";
+            detail = result.badBytes > 0 ? format("%s 回读不一致，位置约在 %s。", formatSize(result.badBytes).c_str(), formatSize(used + result.at).c_str())
+                                         : std::string("系统提示 SD 卡文件系统已损坏。");
+            advice = "请把卡内文件复制到电脑并更换 SD 卡。";
+            break;
+        case CardCheckResult::Kind::StoppedTakingWrites:
+            title = "SD 卡停止写入";
+            detail = format("在约 %s 处停止。", formatSize(used + result.at).c_str());
+            advice = "可能是假卡或已磨损。请把卡内文件复制到电脑。";
+            break;
+        case CardCheckResult::Kind::Refused:
+            title = "检查未能完成";
+            detail = "主机一直拒绝写入。";
+            advice = "没有迹象表明是卡的问题。请重启主机后重试。";
+            break;
+        case CardCheckResult::Kind::TooFull:
+            title = "可用空间不足，无法检查";
+            detail = "请释放一些空间后重试。";
+            break;
+        case CardCheckResult::Kind::Stopped:
+            title = "已停止";
+            detail = left ? "在得出卡的结论前已停止。" : "卡上没有留下任何文件。";
+            break;
+    }
+    // For a card that's fake or failing, what to do comes first, in large, and the test files after it.
+    bool bad = result.kind == CardCheckResult::Kind::Fake || result.kind == CardCheckResult::Kind::Failing ||
+               result.kind == CardCheckResult::Kind::StoppedTakingWrites;
+    const char* stillThere = "仍有部分测试文件残留，下次打开程序时会删除。";
+    {
+        sys::Lock lock(_mutex);
+        if (bad) {
+            _resultsEmptyTitle = advice;
+            advice = left ? stillThere : "测试文件已删除。";
+        } else if (left) {
+            detail += std::string(" ") + stillThere;
+            _resultsEmptyTitle = "仍有测试文件残留";
+        }
+    }
+    finishJob(title, detail, advice);
+}
+
+void App::bringBack(const std::vector<MissingGame>& games) {
+    double started = sys::now();
+    const char* label = "正在恢复到主菜单";
+    int total = (int)games.size(), back = 0;
+    std::set<u64> broughtBack;
+    for (auto& game : games) {
+        {
+            sys::Lock lock(_mutex);
+            _jobIndex = back + 1;
+        }
+        sink().progress(label, back, total, 0);
+        // Each is one change to the console's list, so a power cut leaves the rest to be found missing next time.
+        try {
+            _console->setRecords(game.applicationId, game.records);
+        } catch (const ToolError& e) {
+            logLine(format("The console turned down putting %016llx back on the home menu: %s", (unsigned long long)game.applicationId, e.what()));
+            break;
+        }
+        broughtBack.insert(game.applicationId);
+        back++;
+    }
+    sink().progress(label, back, total, 0);
+    logLine(format("%d of %d games put back on the home menu in %s", back, total, formatElapsed(sys::now() - started).c_str()));
+    {
+        sys::Lock lock(_mutex);
+        _missing.erase(std::remove_if(_missing.begin(), _missing.end(), [&](const MissingGame& game) { return broughtBack.count(game.applicationId) > 0; }), _missing.end());
+        _resultsEmptyTitle = "仅更改了主菜单列表";
+    }
+    // The list of installed games is the home menu's, so it's looked through again to show them.
+    _scanned[TabInstalled] = false;
+    if (back == total)
+        finishJob("完成", total == 1 ? std::string("游戏已重新出现在主菜单。") : format("全部 %d 个游戏已恢复到主菜单。", total), "");
+    else
+        finishJob(back == 0 ? "未恢复" : "并非全部恢复",
+                  format("已将 %d / %d 个游戏恢复到主菜单。主机拒绝了下一个。", back, total),
+                  "请重启主机后重新打开程序以恢复其余游戏。日志中记录了主机的回复。");
 }
 
 /// The folder of an extracted game, a file at a time, as with thousands of them, all at once would look like it had got stuck.

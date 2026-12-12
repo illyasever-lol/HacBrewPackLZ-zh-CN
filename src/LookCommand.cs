@@ -138,7 +138,8 @@ internal static class LookCommand
         using var set = TitleSet.Load(files, keyset, dlcInGameFile: false); // v21：上游原生整合停用
         var jobs = set.Jobs.ToList();
         var estimate = jobs.Count == 0 ? null
-            : SizeEstimate.Together(jobs.Select(job => measure ? Analyzer.Measure(job, options.MeasuringGameOf(job.InputBytes)) : Analyzer.Estimate(job, options)).ToList()).AsInstalled();
+            : SizeEstimate.Together(jobs.Select(job => Analyzer.KnownAsItIs(job, jobs, set, options) is var asItIs && measure
+                ? Analyzer.Measure(job, options.MeasuringGameOf(job.InputBytes), asItIs) : Analyzer.Estimate(job, options, asItIs)).ToList()).AsInstalled();
         var main = jobs.FirstOrDefault(j => j.IsBaseGame) ?? jobs.FirstOrDefault();
         string name = main?.DisplayName ?? Path.GetFileNameWithoutExtension(files[0]);
         bool notSure = estimate is not null && SavingRule.NotSure(estimate, options);
@@ -147,7 +148,7 @@ internal static class LookCommand
         var row = new TitleRow(name, name, main?.Detail ?? "", estimate?.InputBytes ?? fileBytes, files.ToArray())
         {
             Estimate = estimate, NotSure = notSure, BelowMinimum = below, HasUpdate = main?.Update is not null,
-            PackedBytes = estimate is { PackedBytes: > 0 } ? fileBytes : 0, AlreadyCompressed = main?.IsOwnOutput == true,
+            PackedBytes = estimate is { PackedBytes: > 0 } ? fileBytes : 0, AlreadyCompressed = main is not null && Analyzer.IsAlreadyCompressed(main, options),
         };
 
         var figure = GameDetails.Figure(row, options.Compress);

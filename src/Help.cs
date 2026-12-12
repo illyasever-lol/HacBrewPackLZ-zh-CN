@@ -26,6 +26,7 @@ internal static class Help
             "由「必须配合更新补丁才完整」的游戏、用 1.4.3 或更早版本生成的成品，即便内容完整也可能提示需要更新且无法启动。Switch 端的概览会说明此情况，用「修复」即可解决；也可把原始本体与更新补丁重新压缩后再安装。\n\n" +
             "若某个游戏曾被 DBI、sphaira 等安装器在较旧系统上启动过，再用 1.5.0 测试版 2 或更早的 Switch 端压缩，可能会提示需要系统更新。概览同样会说明，用「修复」即可解决。\n\n" +
             "若都不属于以上情况，请报告问题，并附上该游戏和错误代码。",
+
             "a-game-wont-start"),
         new("为压缩游戏添加更新补丁",
             "更新补丁必须整合进经过压缩或重新打包的游戏文件中（hacBrewPackLZ 工具可实现此操作）。如果直接单独安装更新补丁，会导致游戏无法启动。\n\n" +
@@ -35,6 +36,7 @@ internal static class Help
             "若游戏是在 1.5 版本之前的工具中进行压缩且内含更新补丁：此时需要同时提供该补丁文件或原始游戏文件。部分游戏仍需原始文件才能正常处理。\n\n" +
             "若游戏由开发者直接压缩（常见于许多较新的游戏）：此时必须提供原始游戏文件。这类游戏本身已处于极度精简的状态。\n\n" +
             "你的存档数据不会丢失。若要防止主机自动下载更新，请在 Switch 的“系统设置”（System Settings）->“系统”（System）菜单中，关闭“软件自动更新”（Auto-Update Software）功能。",
+
             "updating-a-game"),
         new("缺少密钥",
             "「密钥集中不存在」表示你的密钥比该游戏更旧。请升级 Switch 系统版本，重新运行 Lockpick_RCM，并使用新导出的 prod.keys.",
@@ -46,10 +48,17 @@ internal static class Help
             "许多新游戏本身已经打包得很紧，或把大部分数据放在压缩覆盖不到的位置。「分析」会在实际处理前算出每个游戏能节省的空间；实测低于选项中「最小节省比例」的游戏会归入「已完成」并说明原因。",
             "games-that-barely-shrink"),
         new("把游戏发送到 Switch",
-            "点击「发送到 Switch」，并在同一 Wi-Fi 下打开 Switch 端的 hacBrewPackLZ。游戏会出现在「游戏文件」中：勾选后按 X。也可用 USB 数据线。Windows 需要用 Zadig 安装 WinUSB 驱动；Mac 需要 libusb（brew install libusb）；Linux 一般自带 libusb，另需执行一次以下规则以便当前用户访问 Switch：echo 'SUBSYSTEM==\"usb\", ATTRS{idVendor}==\"057e\", ATTRS{idProduct}==\"3000\", MODE=\"0666\"' | sudo tee /etc/udev/rules.d/70-hacbrewpacklz.rules，然后执行 sudo udevadm control --reload-rules && sudo udevadm trigger",
+            "点击「发送到 Switch」，并在同一 Wi-Fi 下打开 Switch 端的 hacBrewPackLZ。游戏会出现在「游戏文件」中：勾选后按 X。也可用 USB 数据线。\n\n" +
+            "Windows 需要用 Zadig 安装 WinUSB 驱动；Mac 需要 libusb，可用 Homebrew 安装：brew install libusb。\n\n" +
+            "Linux 一般自带 libusb，另需执行一次以下规则，以便当前用户访问 Switch。\n" +
+            "在终端中执行第一条命令写入规则：\n" +
+            "echo 'SUBSYSTEM==\"usb\", ATTRS{idVendor}==\"057e\", ATTRS{idProduct}==\"3000\", MODE=\"0666\"' | sudo tee /etc/udev/rules.d/70-hacbrewpacklz.rules\n" +
+            "再执行第二条命令让规则生效：\n" +
+            "sudo udevadm control --reload-rules && sudo udevadm trigger",
             "sending-games-to-the-switch"),
         new("文件都放在哪里",
             "压缩后的游戏放在原始文件旁，文件名以 [LZ4].nsp 结尾，除非在选项中指定了其他位置。「查看内部」保存的内容放在游戏旁的「游戏文件」文件夹，Android 上则由「保存到…」决定。报告会保存到桌面，Android 上则通过分享发送。",
+
             "where-things-are"),
     ];
 
@@ -63,6 +72,7 @@ internal static class Help
         return Has("file system it was writing to is damaged") ? "SD 卡文件系统已损坏，请在电脑上检查。"
             : Has("(2001-0123)") ? "SD 卡无响应，请重新打开程序。"
             : Has("(2001-0106)") || Has("(2001-0105)") ? "SD 卡正忙，请重试。"
+
             // Before anything the firmware's own error, which follows, could be taken for. The words before 1.6 too, as a report from an older
             // version still says them.
             : Has("can't start compressed games yet") || Has("firmware won't read compressed games") ? "这台主机目前还无法启动压缩游戏。"
@@ -79,6 +89,7 @@ internal static class Help
             : Has("enough room") || Has("not enough space") ? "可用空间不足。"
             : Has("enough memory") || Has("enough free memory") ? "内存不足。"
             : Has("can't be found any more") ? "共享该文件的电脑已停止共享。"
+
             // The system's own code, where the words don't say.
             : FileSystemCodeReason(failure) is { } coded ? coded
             // Anything else that stops a DLC going into its game's file (TitleConverter.Run). With the setting off, the game is made without it.
@@ -87,6 +98,34 @@ internal static class Help
                 || Has("ended earlier than expected") ? "已损坏：请重新转储或下载。"
             : whereItSays is null ? "出错了。" : $"出错了。{whereItSays}";
     }
+
+    /// <summary>What a file that can't be used says on the list. An update that needs parts of the original game a compressed copy doesn't
+    /// have says so in a few words, with what to do: its full reason stays on the command line, in a report and in the line's details. Anything
+    /// else is said as it is.</summary>
+    public static string IssueLine(InputIssue issue)
+    {
+        string said = issue.Message;
+        int needs = said.IndexOf(") needs parts of the original game that the compressed game in '", StringComparison.Ordinal);
+        int name = needs < 0 ? -1 : said.LastIndexOf("' (v", needs, StringComparison.Ordinal);
+        return name > 0 && said.EndsWith(TitleSet.GiveOriginal, StringComparison.Ordinal) ? $"{said[..(name + 1)]} needs the original game: add its file." : said;
+    }
+
+    /// <summary>The game itself can't be done as it is: it's damaged, an update isn't for it, or the keys or its ticket can't open it, so it loses
+    /// its tick, whoever gave it. Trouble with the disk, the room or memory may go another way next time. As cantBeUsed on the Switch.</summary>
+    public static bool CantBeUsed(string failure)
+    {
+        // A DLC that stops its game's file says why after its name (TitleConverter.DlcFailed), and only that decides it: a disk that stops giving
+        // it may go another way next time.
+        if (failure.StartsWith("Its DLC", StringComparison.Ordinal) && failure.IndexOf("': ", StringComparison.Ordinal) is int at and >= 0)
+            return CantBeUsed(failure[(at + 3)..]);
+        string plain = PlainReason(failure, null);
+        bool Has(string text) => plain.Contains(text, StringComparison.Ordinal);
+        return !Has("SD card") && (Has("amaged") || Has("keys") || Has("ticket") || Has("different copy") || Has("eeds the"));
+    }
+
+    /// <summary>Of those, the keys or its ticket couldn't open it, which other keys may.</summary>
+    public static bool KeysCantOpen(string failure) => PlainReason(failure, null) is var plain
+        && (plain.Contains("keys", StringComparison.Ordinal) || plain.Contains("ticket", StringComparison.Ordinal));
 
     /// <summary>What the file system's own error code (2002-NNNN) in a failure means, where nothing in its words says: each number, or range of
     /// them, as the system's list of them has it. The first code with a meaning goes; null if there's none. As plainForFileSystemCode on the
@@ -107,6 +146,7 @@ internal static class Help
                 >= 2500 and <= 2999 => "无法读取游戏卡，请确认已正确插入。",
                 >= 3200 and <= 3499 => "内存不足。",
                 >= 3500 and <= 3999 => "无法访问主机自带存储，请重启主机。",
+
                 // The SD card's FAT itself, before the rest of what says data is corrupted.
                 >= 4681 and <= 4699 => "SD 卡文件系统已损坏，请在电脑上检查。",
                 >= 4000 and <= 4999 => "已损坏：请重新转储或下载。",
@@ -127,12 +167,13 @@ internal static class Help
             : Has("not in the keyset") || Has("not in your keys") ? "请升级 Switch 系统版本，然后用 Lockpick_RCM 重新导出密钥。"
             : Has("needs a title key") || Has("personalized ticket") ? "请使用含票据的游戏副本。"
             : Has("doesn't belong to this base game") ? "若该游戏在压缩或重打包时并入过较早的更新补丁，请同时提供那个更新补丁文件，或原始本体游戏。"
+
             : Has("BKTR") || Has("damaged") || Has("doesn't match") || Has("lies outside the file") || Has("cut short")
                 ? "请重新转储或下载，并确认更新补丁与该游戏版本匹配。"
             : Has("enough free memory") ? "请关闭其他程序后重试。"
             : Has("Something unexpected went wrong") ? "请通过「报告问题」反馈此情况。"
             : null;
-        return next is null || Has(next) ? failure : $"{failure.TrimEnd('.', ' ')}。{next}";
+        return next is null || Has(next) ? failure : $"{failure.TrimEnd('.', ' ')}\n{next}";
     }
 
     /// <summary>Every key's value taken out, whatever the case it's in. Nothing here writes keys down, but a report goes to someone

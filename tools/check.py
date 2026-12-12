@@ -6,9 +6,14 @@
 
 full is for before a build goes to the console or to anyone, and for the end of a batch of changes. It builds the Windows programs as they
 ship (native), the Switch app and the PC build of the Switch app. Then it runs app_test demo, real and check seeds 1 to 4 with all 12 inputs,
-replace_test --once on a game with two programs, session_check (plain, versions, seeds 1 to 4), every matrix section, look_check, and last the
-two tests that open windows, console_screen and gui_shots. --skip takes any of: demo real check session matrix look home gui nro (real also
-leaves out replace_test).
+replace_test --once on a game with two programs, replace_test cutting the power while it replaces a game, its update and its DLC, and
+closing the SD card's link at every request about the journal while it replaces the game with two programs, app_test installing from a PC
+that runs send, session_check (plain, versions, seeds 1 to 4), every matrix section, update_chain.py on the games in
+local.json's update_chain, look_check, the report tests (report_test.py, the report service's own tests,
+and problems_test.py), and last the tests that open windows: console_screen, gui_shots and gui_drop. --skip takes any of: demo real check
+session matrix look home gui nro power pc chain reports drop (real also leaves out replace_test --once).
+
+update_test.py isn't run here, as it uses the update-signing key: the release skill runs it before a release.
 
 quick is for after each change. It runs only what it's given, and builds only what that needs, and only what changed since the last time:
     --only LOG,AGAIN     app_test real with just those HBP_TEST_ONLY_ switches
@@ -17,6 +22,13 @@ quick is for after each change. It runs only what it's given, and builds only wh
     --session 1,2        session_check seeds (--session-modes adds plain and versions)
     --matrix a,b         matrix sections
     --look, --home, --gui    look_check, console_screen, gui_shots
+    --power [N]          replace_test cutting the power: at every Nth step while the game is copied (16 if no N, as full does) and at
+                         every step of the last 80, the swap (about 27 minutes); --power 1 cuts at every step, which should take over an hour;
+                         then replace_test --closing, the SD card's link closing at every request about the journal (about 20 minutes)
+    --pc                 app_test installing from a PC, with send running on this PC (HBP_TEST_ONLY_PC)
+    --chain              update_chain.py on the games in local.json's update_chain
+    --reports            report_test.py, the report service's own tests and problems_test.py (which opens windows for a moment)
+    --drop               gui_drop.py, which moves the mouse pointer, and only once nobody has touched this PC for half a minute
     --nro                build the Switch app as well
 
 setup gets a working copy ready for the matrix: LibHac (copied from local.json's libhac), libhac_check, zstd_check, and the matrix's
@@ -61,9 +73,11 @@ MATRIX_GROUPS = [
     ['names', 'extracting', 'folders', 'copies'],
     ['l2'],
 ]
-SKIPPABLE = ['demo', 'real', 'check', 'session', 'matrix', 'look', 'home', 'gui', 'nro']
+SKIPPABLE = ['demo', 'real', 'check', 'session', 'matrix', 'look', 'home', 'gui', 'nro', 'power', 'pc', 'chain', 'reports', 'drop']
+# replace_test's power cuts during the copying, every so many steps (107 cuts, about 27 minutes): every step should take over an hour.
+POWER_STRIDE = 16
 # What tests read of make_patch_test.py's variants: programs for replace_test --once, and dlcs for the checkers' DLC checks.
-TEST_FILES = {'programs': ['programs.nsp'], 'dlcs': ['base.nsp', 'update.nsp', 'dlc.nsp', 'dlc_small.nsp', 'dlc_small2.nsp', 'merged.nsp']}
+TEST_FILES = {'programs': ['programs.nsp'], 'dlcs': ['base.nsp', 'update.nsp', 'dlc.nsp', 'dlc_small.nsp', 'dlc_small2.nsp', 'dlc_big.nsp', 'merged.nsp']}
 
 
 def fwd(path):
@@ -190,8 +204,9 @@ class Check:
         with open(log, encoding='utf-8', errors='replace') as source:
             return source.read().splitlines()
 
-    def test(self, name, cmd, needs=(), env=None, stall=None, clear=(), keep=(), kind='lines'):
-        """Runs a test once the builds it needs are there, and records how it went."""
+    def test(self, name, cmd, needs=(), env=None, stall=None, clear=(), keep=(), kind='lines', may_skip=False):
+        """Runs a test once the builds it needs are there, and records how it went. With may_skip, exit code 3 and a line starting SKIPPED
+        is a skip, as gui_drop.py says when someone is using the PC."""
         missing = [need for need in needs if not self.built.get(need)]
         if missing:
             return self.record(name, 'skipped', detail=[f"{', '.join(missing)} didn't build"])
@@ -211,6 +226,9 @@ class Check:
             fails = [l for l in lines if l.startswith('FAIL')]
             failed = len(fails)
         detail = fails[:3]
+        skipped = [l for l in lines if l.startswith('SKIPPED')]
+        if may_skip and code == 3 and skipped and not stalled:
+            return self.record(name, 'skipped', seconds=seconds, detail=skipped[:1], log=log)
         if stalled:
             status = 'stalled'
             detail = [f'its log stopped growing for {(stall or self.stall)} min, so it was stopped'] + detail
@@ -434,6 +452,113 @@ class Check:
         return self.test(name, [self.path('host', 'replace_test.exe'), '-k', fwd(self.prod_keys), fwd(work), '--once',
                                 fwd(os.path.join(folder, 'programs.nsp'))], needs=['host'], clear=[work])
 
+    def replace_power(self, stride):
+        """replace_test on the first three inputs, a game with its update and DLC: the power cut at every `stride`th step while the game is
+        copied and at every step of the swap, then while recovering, and the journal turned down after one. Its first pass also checks that
+        no write splits the card's 16 KB blocks."""
+        name = f'replace_test power cuts (every {stride} steps)' if stride > 1 else 'replace_test power cuts (every step)'
+        if self.lacks_inputs(name, 3):
+            return False
+        work = os.path.join(self.out, 'replace_power')
+        return self.test(name, [self.path('host', 'replace_test.exe'), '-k', fwd(self.prod_keys), fwd(work), '--stride', str(stride),
+                                *[fwd(p) for p in self.inputs[:3]]], needs=['host'], clear=[work])
+
+    def replace_closing(self):
+        """replace_test --closing on programs.nsp: the SD card's link closed from the other end (2001-0123) at every request about the
+        journal while it's replaced, done or not first, with a new link to the card working or not. --once does every fourth."""
+        name = "replace_test the card's link closing (every request)"
+        source = os.path.join(self.tree, 'switch', 'host', 'replace_test.cpp')
+        text = ''
+        if os.path.exists(source):
+            with open(source, encoding='utf-8', errors='replace') as code:
+                text = code.read()
+        if '"--closing"' not in text:
+            return self.record(name, 'skipped', detail=["this copy's replace_test has no --closing"])
+        folder = self.made('programs')
+        if not folder:
+            return False
+        work = os.path.join(self.out, 'replace_closing')
+        return self.test(name, [self.path('host', 'replace_test.exe'), '-k', fwd(self.prod_keys), fwd(work), '--closing',
+                                fwd(os.path.join(folder, 'programs.nsp'))], needs=['host'], clear=[work])
+
+    def pc_install(self):
+        """app_test installing from a PC: this check runs send on the first three inputs' copies, unannounced and over the network on this
+        PC alone, and app_test reads the game, its update and its DLC from it (HBP_TEST_ONLY_PC)."""
+        name = 'app_test install from a PC'
+        if len(self.inputs) < 8:
+            return self.record(name, 'skipped', detail=["local.json's checker_inputs has fewer than 8"])
+        if not (self.built.get(self.tool_build()) and self.built.get('host')):
+            return self.record(name, 'skipped', detail=[f"{self.tool_build()} or host didn't build"])
+        share = os.path.join(self.out, 'pc_share')
+        shutil.rmtree(share, ignore_errors=True)
+        os.makedirs(share)
+        log = os.path.join(self.logs, 'send.log')
+        env = dict(self.env, HBP_SEND_UNANNOUNCED='1')
+        # send finds prod.keys in the folder it starts in, as it takes nothing but what to share.
+        with open(log, 'wb') as out:
+            sender = subprocess.Popen([self.tool(), 'send', share], stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                      cwd=self.keys_folder, env=env)
+        try:
+            port, deadline = None, time.time() + 60
+            while port is None and sender.poll() is None and time.time() < deadline:
+                time.sleep(1)
+                found = re.search(r'Port (\d+)\.', open(log, encoding='utf-8', errors='replace').read())
+                port = found.group(1) if found else None
+            if port is None:
+                return self.record(name, 'failed', detail=["send didn't say which port it's on"] + self.read(log)[-2:], log=log)
+            games = [self.inputs[6], self.inputs[7], self.inputs[0], self.inputs[1], self.inputs[2]]
+            return self.app_test('real', [back(g) for g in games], {'HBP_TEST_ONLY_PC': '1', 'HBP_TEST_PC': f'127.0.0.1:{port}',
+                                                                    'HBP_TEST_PC_SHARE': fwd(share)}, name)
+        finally:
+            # Only the send this started.
+            subprocess.run(['taskkill', '/T', '/F', '/PID', str(sender.pid)], capture_output=True)
+            sender.wait()
+            shutil.rmtree(share, ignore_errors=True)
+
+    def update_chain(self):
+        """update_chain.py on each game local.json's update_chain names, as [base, older update, newer update], with the Switch engine too."""
+        games = self.local.get('update_chain') or []
+        if not games:
+            return self.record('update_chain', 'skipped', detail=["local.json has no update_chain games"])
+        if 'libhac_check' not in self.built:
+            self.setup()
+        ok = True
+        for base, older, newer in games:
+            name = f'update_chain {os.path.basename(base).split("[")[0].strip()}'
+            if not all(os.path.exists(p) for p in (base, older, newer)):
+                ok = self.record(name, 'skipped', detail=["one of its files isn't there"]) and ok
+                continue
+            work = os.path.join(self.out, 'update_chain')
+            ok = self.test(name, [sys.executable, '-I', '-u', os.path.join('tests', 'update_chain.py'), self.tool(), self.prod_keys, base, older,
+                                  newer, work, self.path('host', 'hbptool.exe')],
+                           needs=[self.tool_build(), 'host', 'libhac_check'], clear=[work], stall=40) and ok
+        return ok
+
+    def reports(self, windows):
+        """The report tests, against stand-ins on this PC: report_test.py and the report service's own tests, then with `windows`
+        problems_test.py, which opens the Windows app and the home screen for a moment."""
+        work = os.path.join(self.out, 'reports')
+        ok = self.test('report_test', [sys.executable, '-I', '-u', os.path.join('tests', 'report_test.py'), self.tool(), work],
+                       needs=[self.tool_build()], clear=[work])
+        ok = self.test('report service tests', [sys.executable, '-I', '-u', os.path.join('report-service', 'test', 'run_tests.py')]) and ok
+        if windows:
+            ok = self.problems() and ok
+        return ok
+
+    def problems(self):
+        if self.lacks_inputs('problems_test', 1):
+            return False
+        work = os.path.join(self.out, 'problems')
+        return self.test('problems_test', [sys.executable, '-I', '-u', os.path.join('tests', 'problems_test.py'), self.tool(), self.gui(),
+                                           self.keys_folder, self.inputs[0], work], needs=[self.tool_build(), self.gui_build()], clear=[work])
+
+    def drop(self):
+        if self.lacks_inputs('gui_drop (Windows app)', 1):
+            return False
+        shots = os.path.join(self.out, 'drop_shots')
+        return self.test('gui_drop (Windows app)', [sys.executable, '-I', '-u', os.path.join('tests', 'gui_drop.py'), self.gui(), self.keys_folder,
+                                                    self.inputs[0], shots], needs=[self.gui_build()], clear=[shots], keep=[shots], may_skip=True)
+
     def session(self, what):
         dll = self.path('session_check', 'session_check.dll')
         if what in ('plain', 'versions'):
@@ -569,6 +694,11 @@ def full(check):
     if 'real' not in skip:
         check.app_real()
         check.replace_once()
+    if 'power' not in skip:
+        check.replace_power(POWER_STRIDE)
+        check.replace_closing()
+    if 'pc' not in skip:
+        check.pc_install()
     if 'check' not in skip:
         for seed in (1, 2, 3, 4):
             check.app_check(seed)
@@ -577,28 +707,37 @@ def full(check):
             check.session(what)
     for group in sections:
         check.matrix(group)
+    if 'chain' not in skip:
+        check.update_chain()
     if 'look' not in skip:
         check.look()
-    # The two tests that open windows go last, on their own.
+    if 'reports' not in skip:
+        check.reports(windows=False)
+    # The tests that open windows go last, on their own, the one that moves the mouse pointer after the rest.
+    if 'reports' not in skip:
+        check.problems()
     if 'home' not in skip:
         check.home()
     if 'gui' not in skip:
         check.gui_test()
+    if 'drop' not in skip:
+        check.drop()
 
 
 def quick(check):
     a = check.args
-    wanted = any([a.only, a.real, a.demo, a.seeds, a.session, a.matrix, a.look, a.home, a.gui, a.nro])
+    wanted = any([a.only, a.real, a.demo, a.seeds, a.session, a.matrix, a.look, a.home, a.gui, a.nro, a.power, a.pc, a.chain, a.reports,
+                  a.drop])
     if not wanted:
         print('quick needs to be told what to run: see python tools/check.py --help', file=sys.stderr)
         return False
     if a.nro:
         check.build('nro')
-    if a.only or a.real or a.demo or a.seeds or a.look or a.matrix:
+    if a.only or a.real or a.demo or a.seeds or a.look or a.matrix or a.power or a.pc or a.chain:
         check.build('host')
-    if a.matrix or a.look or a.home:
+    if a.matrix or a.look or a.home or a.pc or a.chain or a.reports:
         check.build('dev_pc')
-    if a.gui:
+    if a.gui or a.reports or a.drop:
         check.build('dev_gui')
     if a.session:
         check.build('session')
@@ -610,6 +749,11 @@ def quick(check):
     if a.real:
         check.app_real()
         check.replace_once()
+    if a.power:
+        check.replace_power(a.power)
+        check.replace_closing()
+    if a.pc:
+        check.pc_install()
     if a.only:
         check.app_real(a.only.split(','))
     for seed in (a.seeds.split(',') if a.seeds else []):
@@ -622,12 +766,18 @@ def quick(check):
             check.session(int(seed))
     if a.matrix:
         check.matrix(a.matrix.split(','))
+    if a.chain:
+        check.update_chain()
     if a.look:
         check.look()
+    if a.reports:
+        check.reports(windows=True)
     if a.home:
         check.home()
     if a.gui:
         check.gui_test()
+    if a.drop:
+        check.drop()
     return True
 
 
@@ -651,7 +801,15 @@ def main():
     parser.add_argument('--home', action='store_true')
     parser.add_argument('--gui', action='store_true')
     parser.add_argument('--nro', action='store_true')
+    parser.add_argument('--power', type=int, nargs='?', const=POWER_STRIDE,
+                        help=f'quick: replace_test cutting the power, every N steps while copying ({POWER_STRIDE} if no N; 1 for every step)')
+    parser.add_argument('--pc', action='store_true', help='quick: app_test installing from a PC running send')
+    parser.add_argument('--chain', action='store_true', help="quick: update_chain.py on local.json's update_chain games")
+    parser.add_argument('--reports', action='store_true', help='quick: report_test.py, the report service tests and problems_test.py')
+    parser.add_argument('--drop', action='store_true', help='quick: gui_drop.py, which moves the mouse pointer once the PC is idle')
     args = parser.parse_args()
+    if args.power is not None and args.power < 1:
+        parser.error('--power takes a number of steps, 1 or more')
     if args.skip and any(p not in SKIPPABLE for p in args.skip):
         parser.error('--skip takes: ' + ' '.join(SKIPPABLE))
 

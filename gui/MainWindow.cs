@@ -47,6 +47,15 @@ internal sealed class MainWindow : AppWindow
     /// </summary>
     private Page? _page;
     private readonly Button _back;
+    /// <summary>Until when the status line says that the ticks are the person's now, and what takes it away then.</summary>
+    private long _ticksNoteUntil;
+    private Timer? _ticksNoteTimer;
+    private const int TicksNoteTime = 8000;
+    /// <summary>Until when the status line says to stop measuring first, after the tick box's arrow was clicked while measuring.</summary>
+    private long _stopFirstUntil;
+    /// <summary>Until when the status line says a later update may need the original game, from the start of a job that makes a game one with its
+    /// update. Where the job's other notes go, below its games, it's out of sight in a job of more games than fit.</summary>
+    private long _laterUpdateUntil;
 
     public MainWindow(Session session)
     {
@@ -55,13 +64,14 @@ internal sealed class MainWindow : AppWindow
         // Tall enough for the welcome to fit without scrolling.
         CreateTopLevel(AppInfo.Name, 1024, 768, null);
 
-        _list = Add(new TitleList(row => _session.Toggle(row), all => _session.SelectAll(all), row => _session.Remove(row), issue => _session.Remove(issue), Explorer.Show,
-            OpenDetails, GameMenu, view => _session.SetView(view)));
+        _list = Add(new TitleList(row => NoteTicks(_session.Toggle(row)), all => NoteTicks(_session.SelectAll(all)), row => _session.Remove(row), issue => _session.Remove(issue),
+            Explorer.Show, OpenDetails, GameMenu, view => _session.SetView(view), TicksMenu));
         _addFiles = Add(new Button("添加文件", ButtonStyle.Secondary, AddFiles, Glyph.Add));
         _addFolder = Add(new Button("添加文件夹", ButtonStyle.Secondary, AddFolder, Glyph.Folder));
         _search = Add(new Button("搜索位置", ButtonStyle.Secondary, OpenSearch, Glyph.Search));
         _add = Add(new Button("添加", ButtonStyle.Secondary, OpenAddMenu, Glyph.Add));
         _options = Add(new Button("选项", ButtonStyle.Ghost, OpenOptions, Glyph.Settings));
+
         _more = Add(new Button("", ButtonStyle.Ghost, OpenMore, Glyph.More));
         _chooseKeys = Add(new Button("选择密钥", ButtonStyle.Secondary, ChooseKeys));
         // What happened as the last job went. Details is a game's own page now, as in every version.
@@ -93,7 +103,7 @@ internal sealed class MainWindow : AppWindow
         {
             // Games dropped on any page are for the list, and on the welcome they're as good as Start.
             ClosePage();
-            _session.AddInputs(files);
+            AddNewInputs(files);
         });
 
         Refresh();
@@ -229,6 +239,7 @@ internal sealed class MainWindow : AppWindow
     protected override void OnClosed()
     {
         Animate(false);
+_ticksNoteTimer?.Dispose();
         TickSending(false);
         Win32.PostQuitMessage(0);
     }
@@ -276,8 +287,20 @@ internal sealed class MainWindow : AppWindow
             || (state.KeyProblem is null) != (_state.KeyProblem is null) || (state.Summary is null) != (_state.Summary is null)
             || (state.LastOutput is null) != (_state.LastOutput is null) || (state.Issues.Length == 0) != (_state.Issues.Length == 0);
 
+        // A job that makes a game one with its update says so as it starts, even one over before the window looks again. Going back to the
+        // list ends it.
+        if (state.Job is { } job && job.Said.Contains(TitleJob.LaterUpdateMayNeedOriginal) && (_state.Job is null || (job.Running && !_state.Job.Running)))
+            _laterUpdateUntil = ShownForAWhile();
+        else if (state.Job is null)
+            _laterUpdateUntil = 0;
         _state = state;
         _sendNext = sendNext;
+        // Ticking handed back to the app, or a job started, ends the note about the ticks being the person's.
+        if (!state.TicksYours || state.IsBusy)
+            _ticksNoteUntil = 0;
+        // And measuring stopped ends saying to stop it first.
+        if (state.Activity != SessionActivity.Measuring)
+            _stopFirstUntil = 0;
         _list.Repacking = !Compressing;
         _list.SetData(state);
         _log.SetLines(state.Log);
@@ -305,7 +328,7 @@ internal sealed class MainWindow : AppWindow
 
     /// <summary>Analyze is there while a ticked game has no answer yet, or a thorough analysis has games left to read in full.</summary>
     private bool Analyzable(SessionSnapshot state) =>
-        state.Rows.Any(r => r.Selected && r.NeedsEstimate && !r.IsCompressed) || (!state.IsBusy && state.Rows.Length > 0 && _session.CanMeasure);
+        state.Rows.Any(r => r.ToAnalyze && !r.IsCompressed) || (!state.IsBusy && state.Rows.Length > 0 && _session.CanMeasure);
 
     /// <summary>How far along the job is, for the bar along the bottom and the taskbar. While sending, that's the file the Switch is reading.</summary>
     private static double? ProgressFraction(SessionSnapshot state)
@@ -492,7 +515,14 @@ internal sealed class MainWindow : AppWindow
     {
         if (_page is not null)
             return;
-        TestLayout.Write(this, _list.TestParts().Append(("status", _statusArea, SecondLine())).Append(FirstLineForTest()), ("add", _add), ("options", _options), ("more", _more), ("compress", _compress), ("analyze", _analyze),
+        var parts = _list.TestParts().Append(("status", _statusArea, SecondLine())).Append(FirstLineForTest());
+        if (TicksNoteShown)
+        {
+            var (first, _, font, second) = StatusText();
+            var (_, line, _) = StatusLines(ProgressReporter.KeepFiguresWhole(first), font, ProgressReporter.KeepFiguresWhole(second));
+            parts = parts.Append(("ticks_note_item", NoteLine(line.X, line.Y, line.W).item, Session.WorthItOnly));
+        }
+        TestLayout.Write(this, parts, ("add", _add), ("options", _options), ("more", _more), ("compress", _compress), ("analyze", _analyze),
             ("stop", _stop), ("send", _send), ("details", _details), ("show_output", _showOutput), ("back_to_list", _backToList), ("add_files", _addFiles), ("add_folder", _addFolder), ("search", _search));
     }
 
@@ -585,13 +615,14 @@ internal sealed class MainWindow : AppWindow
         var (first, _, firstFont, _) = StatusText();
         first = ProgressReporter.KeepFiguresWhole(first);
         string second = SecondLine();
-        int said = (first.Length > 0 ? FirstHeight(first, firstFont, width) : 0) + (second.Length > 0 && width > 0 ? (first.Length > 0 ? S(2) : 0) + TextHeight(second, Fonts.Small, width) : 0);
+        int said = (first.Length > 0 ? FirstHeight(first, firstFont, width) : 0) + (second.Length > 0 && width > 0 ? (first.Length > 0 ? S(2) : 0) + SecondHeight(second, width) : 0);
         return Math.Max(S(84), said + S(24) + (_state.IsBusy ? S(14) : 0));
     }
 
     /// <summary>How tall the line that says what's going on is: one line while a job runs, where only a game's name may be shortened,
-    /// and otherwise as many as it takes, so a summary is never cut short.</summary>
-    private int FirstHeight(string first, Font font, int width) => _state.IsBusy || width <= 0 ? S(22) : Math.Max(S(22), TextHeight(first, font, width));
+    /// and otherwise as many as it takes, so a summary is never cut short. The note about the original game as a job starts isn't either.</summary>
+    private int FirstHeight(string first, Font font, int width) => (_state.IsBusy && first != TitleJob.LaterUpdateMayNeedOriginal) || width <= 0
+        ? S(22) : Math.Max(S(22), TextHeight(first, font, width));
 
     /// <summary>For the test: the line that says what's going on, as wide as it needs and as tall as it's given.</summary>
     private (string, Rect, string) FirstLineForTest()
@@ -610,23 +641,88 @@ internal sealed class MainWindow : AppWindow
         var (first, firstColor, firstFont, _) = StatusText();
         first = ProgressReporter.KeepFiguresWhole(first);
         string second = SecondLine();
-        var area = _statusArea;
-        if (area.W <= 0 || area.H <= 0)
+        if (_statusArea.W <= 0 || _statusArea.H <= 0)
             return;
+        var (top, below, oneLine) = StatusLines(first, firstFont, second);
+        if (first.Length > 0)
+            g.Text(first, top, firstFont, firstColor, top.H > S(22) ? TextFlags.Wrapped : TextFlags.Line);
+        if (below.H <= 0)
+            return;
+        if (TicksNoteShown)
+            PaintNoteLine(g, below);
+        else
+            g.Text(second, below, Fonts.Small, p.SubText, oneLine ? TextFlags.Line : TextFlags.Wrapped);
+    }
+
+    /// <summary>Where what's said goes in the bar: its line, and below it the rest, as tall as there's room for, the two together in the middle.</summary>
+    private (Rect first, Rect second, bool oneLine) StatusLines(string first, Font firstFont, string second)
+    {
+        var area = _statusArea;
         int lineHeight = first.Length > 0 ? FirstHeight(first, firstFont, area.W) : S(22);
         int room = area.H - (first.Length > 0 ? lineHeight + S(2) : 0);
-        int secondHeight = second.Length == 0 ? 0 : Math.Min(TextHeight(second, Fonts.Small, area.W), Math.Max(room, 0));
+        int secondHeight = second.Length == 0 ? 0 : Math.Min(SecondHeight(second, area.W), Math.Max(room, 0));
         // Measured against a line of the font itself: two lines of it come out under any fixed guess, and were then cut to one.
         bool oneLine = secondHeight <= TextHeight("Ag", Fonts.Small, area.W);
         int used = (first.Length > 0 ? lineHeight : 0) + (first.Length > 0 && secondHeight > 0 ? S(2) : 0) + secondHeight;
         int y = area.Y + Math.Max((area.H - used) / 2, 0);
+        var top = new Rect(area.X, y, area.W, first.Length > 0 ? lineHeight : 0);
         if (first.Length > 0)
-        {
-            g.Text(first, new Rect(area.X, y, area.W, lineHeight), firstFont, firstColor, lineHeight > S(22) ? TextFlags.Wrapped : TextFlags.Line);
             y += lineHeight + S(2);
-        }
-        if (secondHeight > 0)
-            g.Text(second, new Rect(area.X, y, area.W, secondHeight), Fonts.Small, p.SubText, oneLine ? TextFlags.Line : TextFlags.Wrapped);
+        return (top, new Rect(area.X, y, area.W, secondHeight), oneLine);
+    }
+
+    /// <summary>How tall the words below the status line's first are at a width.</summary>
+    private int SecondHeight(string second, int width) => TicksNoteShown ? NoteLine(0, 0, width).height : TextHeight(second, Fonts.Small, width);
+
+    /// <summary>The note that the ticks are the person's now is up: for a few seconds after ticking by hand said it was due.</summary>
+    private bool TicksNoteShown => Environment.TickCount64 < _ticksNoteUntil;
+
+    private bool LaterUpdateNoteShown => Environment.TickCount64 < _laterUpdateUntil;
+
+    /// <summary>The note's words after Worth it only.</summary>
+    private static string TicksNoteRest => Session.TicksNote[(Session.TicksNote.IndexOf(Session.WorthItOnly) + Session.WorthItOnly.Length)..].TrimStart();
+
+    /// <summary>The note's second sentence: Worth it only drawn as its item on the tick box's menu, then the rest of the words, beside it where
+    /// they fit and under it where they don't. Where each goes from a place in the status area, and how tall the two are.</summary>
+    private (Rect item, Rect rest, int height) NoteLine(int x, int y, int width)
+    {
+        var item = new Rect(x, y, S(30) + TextWidth(Session.WorthItOnly, Fonts.Body) + S(10), S(26));
+        int restWidth = TextWidth(TicksNoteRest, Fonts.Small) + S(2);
+        if (item.W + S(6) + restWidth <= width)
+            return (item, new Rect(item.Right + S(6), y, restWidth, item.H), item.H);
+        int below = TextHeight(TicksNoteRest, Fonts.Small, width);
+        return (item, new Rect(x, item.Bottom + S(2), width, below), item.H + S(2) + below);
+    }
+
+    private void PaintNoteLine(Gfx g, Rect line)
+    {
+        var p = Theme.P;
+        var (item, rest, _) = NoteLine(line.X, line.Y, line.W);
+        // Drawn as the item looks on its menu under the pointer, with an edge, so it reads as something to find there.
+        g.FillRound(item, S(4), p.Hover);
+        g.StrokeRound(item, S(4), p.StrongBorder);
+        g.Icon(Glyph.WorthIt, new Rect(item.X + S(8), item.Y, S(16), item.H), 14, p.SubText);
+        g.Text(Session.WorthItOnly, new Rect(item.X + S(30), item.Y, item.W - S(30), item.H), Fonts.Body, p.Text);
+        g.Text(TicksNoteRest, rest, Fonts.Small, p.SubText, rest.H > item.H ? TextFlags.Wrapped : TextFlags.Line);
+    }
+
+    /// <summary>When ticking by hand says the note is due, it's up for a few seconds, and then the window is woken to take it away.</summary>
+    private void NoteTicks(bool due)
+    {
+        if (due)
+            _ticksNoteUntil = ShownForAWhile();
+    }
+
+    /// <summary>Until when something said in the status line stays up, a few seconds from now, after which the window is woken to take it away.</summary>
+    private long ShownForAWhile()
+    {
+        _ticksNoteTimer?.Dispose();
+        _ticksNoteTimer = new Timer(_ =>
+        {
+            Interlocked.Exchange(ref _refreshPending, 1);
+            PostFromWorker();
+        }, null, TicksNoteTime + 50, Timeout.Infinite);
+        return Environment.TickCount64 + TicksNoteTime;
     }
 
     /// <summary>The word more below what's going on, as it's shown: wrapped where it needs to be, but never inside a figure.</summary>
@@ -642,8 +738,6 @@ internal sealed class MainWindow : AppWindow
         if (s.Activity == SessionActivity.Sending)
             return SendingText(s);
 
-        // A job's own view: the game it's on and all of it together while it runs, which the bar shows. Once it's over, what it came to, and
-        // where the games are once the list is gone back to.
         if (s.Job is { } job)
         {
             if (job.Running)
@@ -668,8 +762,44 @@ internal sealed class MainWindow : AppWindow
                 return (s.Summary ?? job.Headline("→").what, p.Good, Fonts.Strong, sizes + ".");
             return (job.SavedBytes > 0 ? $"已节省 {ProgressReporter.Format(job.SavedBytes)}" : job.Headline("→").what, job.Outcome == UiLevel.Success ? p.Good : p.Warn, Fonts.Strong,
                 $"{sizes}。返回列表后，它们位于「已完成」中。");
-        }
 
+        }
+        return ListStatusText(s);
+    }
+
+    /// <summary>A job's own view: the game it's on and all of it together while it runs, which the bar shows. Once it's over, what it came to,
+    /// and where the games are once the list is gone back to.</summary>
+    private (string first, Rgb firstColor, Font firstFont, string second) JobStatusText(SessionSnapshot s, JobSnapshot job)
+    {
+        var p = Theme.P;
+        if (job.Running)
+        {
+            _progress.Fraction = job.Overall;
+            string doing = s.CurrentCount > 1 ? $"{job.Doing} {s.CurrentIndex} of {s.CurrentCount}: {s.CurrentTitle}" : $"{job.Doing} {s.CurrentTitle}";
+            return (doing, p.Text, Fonts.Strong, $"All together {job.Overall * 100:0}%  ·  {job.Progress}");
+        }
+        var made = s.Rows.Where(r => r.State == RowState.Done).ToList();
+        if (made.Count == 0)
+            return (s.Summary ?? job.Headline("→").what, job.Outcome == UiLevel.Error ? p.Bad : p.Warn, Fonts.Strong,
+                job.Kind == SessionActivity.Verifying ? "检查结果会显示在每个游戏旁，并写入日志。"
+                    : "返回列表后，未完成的项目仍会保留。" + (job.Failed > 0 ? " The log says what happened." : ""));
+        // A check changes nothing, so all there is to say is what it found.
+        if (job.Kind == SessionActivity.Verifying)
+            return (s.Summary ?? job.Headline("→").what, job.Outcome == UiLevel.Success ? p.Good : p.Bad, Fonts.Strong,
+                job.Failed > 0 ? "检查结果会显示在每个游戏旁，并写入日志。" : "返回列表后，所有游戏都保持原样。");
+        if (job.Kind == SessionActivity.Extracting)
+            return (s.Summary ?? job.Headline("→").what, p.Good, Fonts.Strong, "Show in folder opens where the files are.");
+        string sizes = $"{ProgressReporter.Format(made.Sum(r => r.InputBytes))} → {ProgressReporter.Format(made.Sum(r => r.OutputBytes))}";
+        if (job.Repacking)
+            return (s.Summary ?? job.Headline("→").what, p.Good, Fonts.Strong, sizes + ".");
+        return (job.SavedBytes > 0 ? $"{ProgressReporter.Format(job.SavedBytes)} saved" : job.Headline("→").what, job.Outcome == UiLevel.Success ? p.Good : p.Warn, Fonts.Strong,
+            $"{sizes}. Back on the list, they're under Done.");
+    }
+
+    /// <summary>What the status line says on the list, while analyzing or measuring, and of what's ticked.</summary>
+    private (string first, Rgb firstColor, Font firstFont, string second) ListStatusText(SessionSnapshot s)
+    {
+        var p = Theme.P;
         if (s.IsBusy)
         {
             string name = s.Activity switch
@@ -681,6 +811,7 @@ internal sealed class MainWindow : AppWindow
                 _ => "正在校验",
             };
             string first = s.CurrentCount > 0 ? $"{name} 第 {s.CurrentIndex} / {s.CurrentCount} 个：{s.CurrentTitle}" : name + "…";
+
             string second = "";
             if (s.Progress is { } progress)
             {
@@ -698,6 +829,7 @@ internal sealed class MainWindow : AppWindow
         }
 
         string output = _session.Settings.Get("--nspdir") is { Length: > 0 } folder ? $"保存到 {folder}" : "保存在源文件旁";
+
         if (s.UpdateNote is { } note)
             return (note, p.Text, Fonts.Strong, output);
         if (s.Summary is not null)
@@ -712,15 +844,15 @@ internal sealed class MainWindow : AppWindow
         if (_sendNext)
             return ("已准备好发送到 Switch", p.Text, Fonts.Strong, "「发送到 Switch」会把游戏共享给 Switch，由它从这里安装。");
         // Games a first look isn't sure of aren't ticked, and may save more than it seems: a thorough analysis reads them in full, and ticks the
-        // ones worth it. Compressing only does what's ticked.
+        // ones worth it, until the ticks are the person's. Compressing only does what's ticked.
         int notSure = s.Rows.Count(r => r.NotSure && !r.Selected && !r.IsDone(BatchMode.Convert) && !r.IsFolder);
         string maybe = notSure == 0 ? "" : $"{notSure} 个游戏尚未确定，可能还能省更多：「完整分析」会完整读取它们的全部数据。";
         // On Done with nothing ticked, what compressing them came to, as on the Switch.
-        int compressed = s.View == GamesShown.Done ? s.Rows.Count(r => r.IsCompressed || r.IsDone(BatchMode.Convert)) : 0;
+        int compressed = s.View == GamesShown.Done ? s.CompressedCount : 0;
         if (compressed > 0 && !s.Rows.Any(r => r.Selected))
         {
             long freedAll = s.Rows.Sum(r => r.State == RowState.Done && r.OutputBytes < r.InputBytes ? r.InputBytes - r.OutputBytes : r.Freed);
-            return ($"{compressed} 个游戏已压缩{(freedAll > 0 ? $"  ·  共释放 {ProgressReporter.Format(freedAll)}" : "")}",
+            return ($"{compressed} 个游戏已压缩{(freedAll > 0 ? $"  ·  已释放 {ProgressReporter.Format(freedAll)}" : "")}",
                 p.Text, Fonts.Strong, $"勾选要解包或检查的游戏。  {output}。");
         }
         if (s.Rows.Length > 0 && !s.Rows.Any(r => r.Selected))
@@ -795,6 +927,52 @@ internal sealed class MainWindow : AppWindow
         return ($"正在发送 {Path.GetFileName(file)}", p.Text, Fonts.Strong, string.Join("  ·  ", parts));
     }
 
+    /// <summary>
+    /// v33 游戏分身：弹出填入框，默认原 TID。填入合理的新 TID 后以它重打包本体/更新/全部 DLC。
+    /// 不合理则用 FormAction 返回的错误串提示「无法保存」，弹窗不关闭。
+    /// </summary>
+    private void OpenTidEditor(TitleRow row)
+    {
+        ulong original = _session.TitleIdOf(row.Key);
+        if (original == 0)
+            return;
+        var store = new TidStore(original);
+        var spec = new OptionSpec("--tidvalue", "游戏 TID（16 位十六进制）", OptionKind.Hex, 0,
+            $"原始 TID：{original:X16}。填入新 TID 后，本体及其 DLC 会以新 TID 重新打包输出，原文件不变。")
+        {
+            Placeholder = original.ToString("X16"),
+        };
+        var group = new OptionGroup("编辑游戏 TID", [spec]);
+        string? error = null;
+        OpenPage(new FormPage(this, "编辑游戏 TID", [group], store,
+            [new FormAction("保存", ButtonStyle.Primary, () =>
+            {
+                string typed = store.Get("--tidvalue").Trim();
+                if (typed.Length == 0)
+                    return "无法保存：请填入 TID";
+                if (!ulong.TryParse(typed.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? typed[2..] : typed,
+                        System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out ulong tid))
+                    return "无法保存：TID 必须是 16 位十六进制数";
+                if (tid < Npdm.MinTitleId || tid > Npdm.MaxTitleId)
+                    return $"无法保存：TID 需在 {Npdm.MinTitleId:X16} - {Npdm.MaxTitleId:X16} 范围内";
+                if (tid == original)
+                    return "无法保存：新 TID 与原 TID 相同";
+                if (_session.CloneGame(row.Key, tid))
+                    return null;
+                return "无法保存：程序正忙或该游戏不可处理";
+            })],
+            outcome: _ => error));
+    }
+
+    /// <summary>TID 编辑弹窗的内存表单存储：只在弹窗活着时持有输入值，不写入设置。</summary>
+    private sealed class TidStore(ulong original) : IFormStore
+    {
+        private readonly Dictionary<string, string> _values = new() { ["--tidvalue"] = original.ToString("X16") };
+        public string Get(string flag) => _values.GetValueOrDefault(flag, "");
+        public string? Set(OptionSpec option, string value) { _values[option.Flag] = value; return null; }
+        public string HelpOf(OptionSpec option) => option.Help;
+    }
+
     /// <summary>A game's own page: everything about it, and what can be done to it.</summary>
     private void OpenDetails(TitleRow row) => OpenPage(new DetailsPage(this, _session, row.Key));
 
@@ -817,9 +995,28 @@ internal sealed class MainWindow : AppWindow
         }
         if (row.OutputPath is { } output)
             items.Add(("在文件夹中显示", Glyph.FolderOpen, () => Explorer.Show(output)));
+
+        // v33 游戏分身：选项开启后，菜单最底部提供 TID 编辑。
+        bool cloning = _session.Settings.Get("--clonename") == "1";
+        // v33 修订：文件夹形式的游戏（解包所得）同样提供 TID 编辑入口。
+        if (cloning && free)
+            items.Add(("编辑游戏 TID", Glyph.Rename, () => OpenTidEditor(row)));
         if (free)
             items.Add(("从列表中移除", Glyph.Close, () => _session.Remove(row)));
         _ = new PopupList(this, at, items.ToArray());
+    }
+
+    /// <summary>Rename the file, for the game with this key, or Rename ticked: the first file's old name and new, asked first, with No, which
+    /// keeps the names, chosen to begin with.</summary>
+    internal void AskToRename(string? only)
+    {
+        var plan = _session.RenamePlan(only);
+        if (plan.Count == 0)
+            return;
+        var (from, to) = plan[0];
+        string asked = $"{Session.RenameQuestion(plan.Count)}\n\n{Path.GetFileName(from)}\n\u2192 {Path.GetFileName(to)}";
+        if (Win32.MessageBoxW(Handle, asked, AppInfo.Name, Win32.MB_YESNO | Win32.MB_DEFBUTTON2) == Win32.IDYES)
+            _session.Rename(only);
     }
 
     /// <summary>Straight into a game, by way of its Details, which Back then goes to.</summary>
@@ -830,6 +1027,30 @@ internal sealed class MainWindow : AppWindow
         details.OpenInsideWhenOpen();
     }
 
+    /// <summary>The arrow beside the tick box at the top of the list, or a right click on the box: ticking them all, none, or only what's worth
+    /// compressing, which hands ticking back to the app. Each is there only when it would change something, as on the Switch, so with
+    /// compression off there's no Worth it only.</summary>
+    private void TicksMenu(Rect at)
+    {
+        // Ticks wait for measuring, so the arrow is an outline then, and says so.
+        if (_state.Activity == SessionActivity.Measuring)
+        {
+            _stopFirstUntil = ShownForAWhile();
+            Refresh();
+            return;
+        }
+        if (_state.IsBusy || _state.Rows.Length == 0)
+            return;
+        var items = new List<(string, char, Action)>();
+        if (!_state.Rows.All(r => r.Selected))
+            items.Add(("全选", Glyph.TickAll, () => NoteTicks(_session.SelectAll(true))));
+        if (_state.Rows.Any(r => r.Selected))
+            items.Add(("取消全选", Glyph.UntickAll, () => NoteTicks(_session.SelectAll(false))));
+        if (_state.WorthItChanges)
+            items.Add((Session.WorthItOnly, Glyph.WorthIt, () => _session.TickWorthIt()));
+        _ = new PopupList(this, at, items.ToArray());
+    }
+
     /// <summary>The arrow on Compress: the other things to do to all the ticked games.</summary>
     private void TickedMenu(Rect button)
     {
@@ -837,31 +1058,40 @@ internal sealed class MainWindow : AppWindow
         if (ticked == 0 || _state.IsBusy && _state.Activity != SessionActivity.Measuring)
             return;
         string games = ticked == 1 ? "勾选的游戏" : $"勾选的 {ticked} 个游戏";
-        var items = new (string, char, Action)[]
+        var items = new List<(string, char, Action)>
         {
             ($"解包 {games}", Glyph.Folder, () => _session.Extract()),
             ($"检查 {games} 是否损坏", Glyph.Check, () => _session.Check()),
-            (ticked == 1 ? "重新分析" : "重新分析", Glyph.Search, () => _session.AnalyzeAgain()),
-            (ticked == 1 ? "从列表中移除" : "从列表中移除", Glyph.Close, () => _session.RemoveTicked()),
+            ("重新分析", Glyph.Search, () => _session.AnalyzeAgain()),
         };
-        _ = new PopupList(this, button with { X = button.Right - S(280), W = S(280) }, items);
+        if (_session.RenamePlan().Count > 0)
+            items.Add(("重命名已勾选", Glyph.Rename, () => AskToRename(null)));
+        items.Add((ticked == 1 ? "从列表中移除" : "从列表中移除", Glyph.Close, () => _session.RemoveTicked()));
+        _ = new PopupList(this, button with { X = button.Right - S(280), W = S(280) }, items.ToArray());
+    }
+
+    /// <summary>Adding games always lands on the 待处理 view, not the one last visited.</summary>
+    private void AddNewInputs(IEnumerable<string> paths)
+    {
+        _session.SetView(GamesShown.ToDo);
+        _session.AddInputs(paths);
     }
 
     private void AddFiles()
     {
         var files = FileDialogs.OpenFiles(Handle, "添加游戏文件", "游戏文件", GameArchive.DialogFilter, multiple: true);
         if (files.Count > 0)
-            _session.AddInputs(files);
+            AddNewInputs(files);
     }
 
     private void AddFolder()
     {
         var folders = FileDialogs.OpenFolders(Handle, "添加游戏文件夹，或要搜索游戏文件的目录", multiple: true);
         if (folders.Count > 0)
-            _session.AddInputs(folders);
+            AddNewInputs(folders);
     }
 
-    private void OpenSearch() => OpenPage(new SearchPage(this, files => _session.AddInputs(files)));
+    private void OpenSearch() => OpenPage(new SearchPage(this, files => AddNewInputs(files)));
 
     private void ChooseKeys()
     {

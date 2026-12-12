@@ -140,6 +140,20 @@ internal sealed class KeptOriginalSource : DataSource
 
     public override long Length { get; }
     public override bool ReadsAtOnce => _image.ReadsAtOnce;
+    public string Kind => _kind;
+
+    /// <summary>Whether it has all of a stretch of the original game.</summary>
+    public bool Holds(long offset, long length)
+    {
+        for (long end = offset + length; offset < end;)
+        {
+            var reaching = _ranges.Where(r => r.Original <= offset && offset < r.Original + r.Length).ToList();
+            if (reaching.Count == 0)
+                return false;
+            offset = reaching.Max(r => r.Original + r.Length);
+        }
+        return true;
+    }
 
     public override void Read(long offset, byte[] buffer, int bufferOffset, int count)
     {

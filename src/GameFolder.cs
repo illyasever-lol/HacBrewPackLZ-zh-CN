@@ -8,12 +8,58 @@ internal sealed class GameFolder
     public required string Name { get; init; }
     public required ulong TitleId { get; init; }
     public required uint Version { get; init; }
+    /// <summary>The version the game shows, such as 1.0.2, from its control data. Null if it shows none.</summary>
+    public string? DisplayVersion { get; init; }
     public required long Bytes { get; init; }
     public byte[]? Icon { get; init; }
+
+    /// <summary>v34：解包出的 DLC 文件夹（只有 data/，没有 exefs/control），元数据靠文件夹名里的 TID 恢复。</summary>
+    public bool IsDlc { get; init; }
+
+    /// <summary>v34：DLC 所属本体的 TID，用于整合打包时按 TID 配对；本体文件夹为其自身 TID。</summary>
+    public ulong ApplicationId { get; init; }
 
     public static bool IsOne(string folder) =>
         File.Exists(System.IO.Path.Combine(folder, "exefs", "main.npdm")) && File.Exists(System.IO.Path.Combine(folder, "control", "control.nacp")) &&
         !File.Exists(System.IO.Path.Combine(folder, NotFinished));
+
+    /// <summary>v34：解包出的 DLC 文件夹：有 data/ 内容、文件夹名带 16 位十六进制 TID，且不是本体文件夹或半成品。</summary>
+    public static bool IsDlcOne(string folder)
+    {
+        if (File.Exists(System.IO.Path.Combine(folder, NotFinished)) || IsOne(folder))
+            return false;
+        if (!Directory.Exists(System.IO.Path.Combine(folder, "data")))
+            return false;
+        return TitleIdFromName(folder) is not null;
+    }
+
+    /// <summary>v34：从文件夹名解析 16 位十六进制 TID（大小写不敏感），取最后出现的一个。</summary>
+    public static ulong? TitleIdFromName(string folder)
+    {
+        string last = System.IO.Path.GetFileName(folder.TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar));
+        var span = last.AsSpan();
+        for (int i = span.Length - 16; i >= 0; i--)
+        {
+            bool hex = true;
+            for (int j = 0; j < 16; j++)
+            {
+                char c = span[i + j];
+                if (!Uri.IsHexDigit(c)) { hex = false; break; }
+            }
+            if (!hex)
+                continue;
+            // 前后不能是十六进制字符，避免从更长的十六进制串里截一段。
+            if (i > 0 && Uri.IsHexDigit(span[i - 1])) continue;
+            if (i + 16 < span.Length && Uri.IsHexDigit(span[i + 16])) continue;
+            if (ulong.TryParse(span.Slice(i, 16), System.Globalization.NumberStyles.HexNumber,
+                    System.Globalization.CultureInfo.InvariantCulture, out ulong tid) && tid != 0)
+                return tid;
+        }
+        return null;
+    }
+
+    /// <summary>v34：Switch 规则——DLC 的本体 TID 为把 DLC TID 的低 13 位清零。</summary>
+    public static ulong BaseOf(ulong dlcTitleId) => dlcTitleId & ~0x1FFFUL;
 
     /// <summary>
     /// What extracting puts in a game's folder first and takes away once all of it is out, the same on every version. While it's there, the
@@ -27,6 +73,18 @@ internal sealed class GameFolder
     public static GameFolder Open(string folder)
     {
         folder = System.IO.Path.GetFullPath(folder);
+        // v34：解包出的 DLC 文件夹没有 npdm/nacp，靠文件夹名恢复 TID 与本体关联。
+        if (IsDlcOne(folder))
+        {
+            ulong dlcTid = TitleIdFromName(folder)!.Value;
+            long dlcBytes = RomFsBuilder.FolderBytes(System.IO.Path.Combine(folder, "data"));
+            return new GameFolder
+            {
+                Path = folder, Name = System.IO.Path.GetFileName(folder), TitleId = dlcTid, Version = 0,
+                Bytes = dlcBytes, Icon = IconIn(System.IO.Path.Combine(folder, "control")),
+                IsDlc = true, ApplicationId = BaseOf(dlcTid), DisplayVersion = null,
+            };
+        }
         Npdm.Load(System.IO.Path.Combine(folder, "exefs", "main.npdm"), 0, null, out ulong titleId);
         string control = System.IO.Path.Combine(folder, "control");
         var nacp = File.ReadAllBytes(System.IO.Path.Combine(control, "control.nacp"));
@@ -47,7 +105,12 @@ internal sealed class GameFolder
 
         // Counted as building it goes through it, links to folders and all, a link back to a folder it's in said as building it says it.
         long bytes = Parts(folder).Sum(RomFsBuilder.FolderBytes);
-        return new GameFolder { Path = folder, Name = name, TitleId = titleId, Version = version, Bytes = bytes, Icon = IconIn(control) };
+        return new GameFolder
+        {
+            Path = folder, Name = name, TitleId = titleId, Version = version, Bytes = bytes, Icon = IconIn(control),
+            DisplayVersion = Nacp.DisplayVersion(nacp) is { Length: > 0 } shown ? shown : null,
+            IsDlc = false, ApplicationId = titleId,
+        };
     }
 
     /// <summary>The folders that go into the NSP.</summary>
@@ -89,7 +152,7 @@ internal sealed class GameFolder
         chosen.TitleVersion = Version;
         string directory = chosen.NspDirSet ? chosen.NspDir : System.IO.Path.GetDirectoryName(Path)!;
         // Beside the folder, where the game it was extracted from may well be, under this very name.
-        chosen.OutputPath = LocalNames.FreePath(System.IO.Path.Combine(directory, $"{LocalNames.ForOutputName(Name)} [{TitleId:X16}][v{Version}]{(chosen.Compress ? "[LZ4]" : "")}.nsp"));
+        chosen.OutputPath = LocalNames.FreePath(System.IO.Path.Combine(directory, FileNames.ForGame(Name, TitleId, Version, 0, chosen.Compress, chosen.Name, DisplayVersion)));
         return chosen;
     }
 
@@ -104,7 +167,8 @@ internal sealed class GameFolder
             // A whole drive can take a while, and being asked to stop shouldn't have to wait for the end of it.
             token.ThrowIfCancellationRequested();
             string folder = pending.Pop();
-            if (IsOne(folder))
+            // v34：本体文件夹与解包出的 DLC 文件夹都作为游戏文件夹列出；DLC 文件夹含 data/ 与 TID 名。
+            if (IsOne(folder) || IsDlcOne(folder))
             {
                 found.Add(folder);
                 continue;

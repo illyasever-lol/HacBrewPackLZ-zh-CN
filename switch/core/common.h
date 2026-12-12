@@ -2,6 +2,7 @@
 // the same bytes on a console as on a PC. It knows nothing of the console or of any screen: see sys.h and console.h.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -55,23 +56,34 @@ struct DamagedFileSystem : ToolError {
     using ToolError::ToolError;
 };
 
+/// What was just written came back damaged: it didn't read back the same, or the system found the data damaged as it read it back. The card
+/// is giving back something other than what was put on it, so this stops the job as a damaged file system does: writing more can only lose more.
+struct DamagedData : DamagedFileSystem {
+    using DamagedFileSystem::DamagedFileSystem;
+};
+
 /// A FAT file system the system has found damaged: the 2002-4681 to 2002-4699 range, as an SD card or the console's own storage can be.
 inline bool isDamagedFileSystem(u32 module, u32 description) { return module == 2 && description >= 4681 && description <= 4699; }
 
-/// Whether what went wrong is a damaged file system, whether it came as one or was passed on in other words, which keep the system's code.
-inline bool saysFileSystemDamaged(const ToolError& e) {
-    if (dynamic_cast<const DamagedFileSystem*>(&e))
-        return true;
-    std::string text = e.what();
+/// Data the system found damaged as it read it: the 2002-4000 to 2002-4999 range, a damaged file system among them.
+inline bool isDamagedData(u32 module, u32 description) { return module == 2 && description >= 4000 && description <= 4999; }
+
+/// Whether a message carries a 2002 code that `matches` takes, as what's passed on in other words keeps the system's code.
+inline bool carriesCode(const std::string& text, bool (*matches)(u32 module, u32 description)) {
     for (size_t at = text.find("2002-"); at != std::string::npos; at = text.find("2002-", at + 5)) {
         u32 description = 0;
         size_t i = at + 5;
         for (; i < text.size() && i < at + 9 && text[i] >= '0' && text[i] <= '9'; i++)
             description = description * 10 + (u32)(text[i] - '0');
-        if (i == at + 9 && isDamagedFileSystem(2, description))
+        if (i == at + 9 && matches(2, description))
             return true;
     }
     return false;
+}
+
+/// Whether what went wrong is a damaged file system, or damaged data, whether it came as one or was passed on in other words.
+inline bool saysFileSystemDamaged(const ToolError& e) {
+    return dynamic_cast<const DamagedFileSystem*>(&e) != nullptr || carriesCode(e.what(), isDamagedFileSystem);
 }
 
 /// The person asked to stop.
@@ -132,6 +144,29 @@ bool fromHex(const std::string& text, Bytes& out);
 /// Sizes the way the rest of the tool shows them: 1 GB is 1024 MB.
 std::string formatSize(i64 bytes);
 std::string formatElapsed(double seconds);
+
+/// The least that's always left free on the storage being written to. The system needs some for itself, and a tester whose card was filled to
+/// the last byte has had a console that crashes at start-up since.
+constexpr i64 RoomToKeep = 64LL << 20;
+
+/// Set while a job runs that the person chose to go on with, though it would leave less than 2% of the console's storage free: it then
+/// keeps RoomToKeep, as before 1.5.5.
+inline std::atomic<bool> keepingTheLeast{false};
+
+/// What's left free on the console's own storage, its memory and the SD card: 2% of it, never less than RoomToKeep. With emuMMC the console's
+/// own memory sits on the SD card too, and cards filled to the brim are where consoles have come to harm. USB drives and PCs keep RoomToKeep.
+inline i64 roomToKeepOn(i64 total) { return keepingTheLeast ? RoomToKeep : std::max(RoomToKeep, total / 50); }
+
+/// How much room something growing should hold next. It holds `held` now, has to reach `end`, and its storage has `free` more. It takes a
+/// `step` more while that still leaves `keep` free, then only what it needs, and gives -1 when even that would leave less.
+i64 roomToHold(i64 held, i64 end, i64 step, i64 free, i64 keep = RoomToKeep);
+
+/// What's kept free, as said: "18.6 GB (2% of it)" where it's the share of a storage `total` bytes big, or just the amount.
+std::string keptFree(i64 keep, i64 total);
+/// What's said when a copy that came to more than expected would leave less than `keep` on `where`, a storage `total` bytes big.
+std::string noRoomToKeep(const char* where, i64 keep = RoomToKeep, i64 total = 0);
+/// What's said when the system won't say how much is free on `where` while a copy grows, with the code it gave.
+std::string roomNotKnown(const char* where, const std::string& code);
 
 bool endsWithNoCase(const std::string& text, const char* suffix);
 bool equalsNoCase(const std::string& a, const std::string& b);

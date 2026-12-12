@@ -6,7 +6,11 @@ table that takes unchanged 16 KiB blocks from the base. usage: make_patch_test.p
 Variants: plain, compressed_update, compressed_both. Writes base.nsp, update.nsp, dlc.nsp, romfs_new/ and exefs_new/.
 A fourth, shared, is a game of its own (0100ABCD9ABC0000, "Shared Pieces Test") with a RomFS of its own, small enough to be analyzed whole,
 whose update holds data/incompressible.bin twice more, read from the base each time, as updates often read the same part of the original game
-from more than one place. Its blocks come from wherever the base holds them, not only from the same place. A fifth, repeats (0100ABCD9ABE0000,
+from more than one place. Its blocks come from wherever the base holds them, not only from the same place. It also writes update_mixed.nsp,
+the same update with the first block it reads from the base half from there and half from its own data, as real updates' tables often split
+a block, and update_mixed_bad.nsp, with a byte of that half of its own changed. update_mixed_alone.nsp reads only that half block from the
+base, so there's no block made only of the base's data to compare, and update_gap.nsp's table leaves out its first run, so the start of the
+section isn't covered. A fifth, repeats (0100ABCD9ABE0000,
 "Repeats Test"), is the same with a game that also holds some of its own data again, which compressing finds as it reads. A sixth, copies
 (0100ABCD9AC00000, "File Copies Test"), holds copies of its own files, which the estimate sees from the file table: a whole copy under another
 name, and a pack with the same name and the same parts in another order. It also has files the estimate mustn't take for copies: versions of a
@@ -22,7 +26,8 @@ the second holds data/only_in_two.bin.
 
 dlcs writes what plain does, plus dlc_small.nsp, a second DLC (0100ABCD12341002) with under 64 KB of game data, too little to compress,
 merged.nsp, which holds the game, its update and both DLC in one file, the small DLC first, and dlc_small2.nsp, a third DLC
-(0100ABCD12341003) as small as the second.
+(0100ABCD12341003) as small as the second, and dlc_big.nsp, a fourth (0100ABCD12341004) with 1.5 MB of data that doesn't compress, so
+compressed it still has game data enough to be compressed again.
 """
 import hashlib, os, random, shutil, struct, subprocess, sys
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -173,12 +178,17 @@ def romfs_files(section, fs):
     return files
 
 
-def patch_section(new, old, file_offset, new_fs, moved=()):
+def patch_section(new, old, file_offset, new_fs, moved=(), split=None, gap=False):
     """Takes every 16 KiB block of the new section that the old one holds from there, the rest from the update's own data. moved says where
-    else the old one may hold a block: (start, end, how far from there) for each file of the new one."""
+    else the old one may hold a block: (start, end, how far from there) for each file of the new one. With split, the first block of game
+    data it takes from the old one comes half from there and half from its own data, with a byte of that half changed if split is 'bad', and
+    nothing else from the old one if it's 'alone'. With gap, the table leaves out its first run."""
+    alone = split == 'alone'
     known = {}
     for offset in range(0, len(old) - CHUNK + 1, CHUNK):
         known.setdefault(old[offset:offset + CHUNK], offset)
+    levels = struct.unpack_from('<I', new_fs, 0x14)[0]
+    data_start = struct.unpack_from('<Q', new_fs, 0x18 + (levels - 2) * 0x18)[0]
 
     own = bytearray()
     runs = []
@@ -190,20 +200,33 @@ def patch_section(new, old, file_offset, new_fs, moved=()):
             if start <= virtual < end and virtual + shift >= 0 and old[virtual + shift:virtual + shift + CHUNK] == chunk:
                 source = virtual + shift
                 break
+        if alone and source is not None and not (split and virtual >= data_start):
+            source = None
         if source is None:
-            kind, physical = 1, len(own)
+            pieces = [(virtual, len(own), 1)]
             own += chunk
+        elif split and virtual >= data_start:
+            half = bytearray(chunk[CHUNK // 2:])
+            if split == 'bad':
+                half[0x100] ^= 0xFF
+            pieces = [(virtual, source, 0), (virtual + CHUNK // 2, len(own), 1)]
+            own += half
+            reused += CHUNK // 2
+            split = None
         else:
-            kind, physical = 0, source
+            pieces = [(virtual, source, 0)]
             reused += len(chunk)
-        if runs and runs[-1][2] == kind and runs[-1][1] + (virtual - runs[-1][0]) == physical:
-            continue
-        runs.append((virtual, physical, kind))
+        for at, physical, kind in pieces:
+            if not (runs and runs[-1][2] == kind and runs[-1][1] + (at - runs[-1][0]) == physical):
+                runs.append((at, physical, kind))
+    assert not split, 'no block of game data to split'
     own += b'\0' * (-len(own) % NODE)
     print(f'{VARIANT}: {reused} bytes reused from the base, {len(own)} bytes of update data in {len(runs)} runs')
 
     last_runs.clear()
     last_runs.extend(runs)
+    if gap:
+        runs = runs[1:]
     indirect, indirect_header = bktr([struct.pack('<qqi', *r) for r in runs], 0x14, len(new))
 
     regions = max(len(own) // 0x100000, 1)
@@ -517,6 +540,20 @@ for name, program in (('update_v2.nsp', patch_program), ('update_same_v2.nsp', s
         (rights_id.hex() + '.tik', bytes(ticket)),
     ]))
 
+if VARIANT == 'shared':
+    for name, split, gap in (('update_mixed.nsp', 'whole', False), ('update_mixed_bad.nsp', 'bad', False), ('update_mixed_alone.nsp', 'alone', False),
+                             ('update_gap.nsp', None, True)):
+        mixed_program = make_nca(0, title_id, {0: sections[0], 1: patch_section(romfs_plain, base_program.sections[1][1], 0xC00 + len(exefs_plain),
+                                                                                  romfs_fs, moved, split, gap)}, rights_id)
+        mixed_meta = meta_nca(title_id + 0x800, f'Patch_{title_id + 0x800:016x}.cnmt',
+                              cnmt(title_id + 0x800, 65536, 0x81, extended, [record(mixed_program, 1), record(new_control_raw, 3)]))
+        open(os.path.join(OUT, name), 'wb').write(write_pfs0([
+            (nca_name(mixed_program), mixed_program),
+            (nca_name(new_control_raw), new_control_raw),
+            (nca_name(mixed_meta, '.cnmt.nca'), mixed_meta),
+            (rights_id.hex() + '.tik', bytes(ticket)),
+        ]))
+
 shutil.rmtree(os.path.join(OUT, 'exefs_new'), ignore_errors=True)
 shutil.copytree(os.path.join(TITLE, 'exefs'), os.path.join(OUT, 'exefs_new'))
 
@@ -551,6 +588,10 @@ if VARIANT == 'dlcs':
     shutil.copytree(os.path.join(TITLE, 'control'), small2_dir)
     open(os.path.join(small2_dir, 'dlc_small2.bin'), 'wb').write(b'Another small DLC. ' * 100)
     make_dlc('dlc_small2', title_id + 0x1003, small2_dir)
+    big_dir = os.path.join(work, 'dlc_big_romfs')
+    shutil.copytree(os.path.join(TITLE, 'control'), big_dir)
+    open(os.path.join(big_dir, 'dlc_big.bin'), 'wb').write(hashlib.shake_128(b'a big DLC').digest(1_500_000))
+    make_dlc('dlc_big', title_id + 0x1004, big_dir)
 
 shutil.rmtree(work, ignore_errors=True)
 print('ready', OUT)

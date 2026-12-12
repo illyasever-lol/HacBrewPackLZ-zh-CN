@@ -44,8 +44,7 @@ internal sealed class Builder
         using (_nsp = new NspWriter(nspPath, contentCount))
         {
             records.Add(new ContentRecord(WriteProgramNca(titleId, npdm, signer, ref summary), Cnmt.ContentTypeProgram));
-            records.Add(new ContentRecord(WriteRomFsNca("Control", NcaContentType.Control, _options.ControlDir, titleId,
-                new Dictionary<string, byte[]> { ["control.nacp"] = nacp }), Cnmt.ContentTypeControl));
+            records.Add(new ContentRecord(WriteRomFsNca("Control", NcaContentType.Control, _options.ControlDir, titleId, ControlFiles(nacp)), Cnmt.ContentTypeControl));
             if (_options.HtmlDocDir is { } html)
                 records.Add(new ContentRecord(WriteRomFsNca("HtmlDoc", NcaContentType.Manual, html, titleId, null), Cnmt.ContentTypeHtmlDocument));
             if (_options.LegalInfoDir is { } legal)
@@ -100,7 +99,11 @@ internal sealed class Builder
         return _nsp.EndNca(builder, NcaContentType.Program, titleId, signer);
     }
 
-    private NcaInfo WriteRomFsNca(string label, NcaContentType type, string directory, ulong titleId, IReadOnlyDictionary<string, byte[]>? replacements)
+    /// <summary>What the control folder's files are built with: the name and icons patched in, and without the mark of a copy it was extracted
+    /// from, which would say what that copy was made at. The Switch builds it the same way.</summary>
+    public static Dictionary<string, byte[]?> ControlFiles(byte[] nacp) => new() { ["control.nacp"] = nacp, [CopyMark.FileName] = null };
+
+    private NcaInfo WriteRomFsNca(string label, NcaContentType type, string directory, ulong titleId, IReadOnlyDictionary<string, byte[]?>? replacements)
     {
         var sections = new NcaSection?[] { NcaSections.RomFs(RomFsBuilder.Build(directory, replacements), !_options.Plaintext, null) };
         return _nsp.WriteNca(_writer, label, type, titleId, sections, null);
@@ -136,6 +139,77 @@ internal sealed class Builder
         }
     }
 
+    /// <summary>v34：一个解包出的 DLC 文件夹，元数据靠文件夹名恢复。</summary>
+    public readonly record struct DlcInput(string DataDir, ulong TitleId, ulong BaseId);
+
+    /// <summary>v34：把本体文件夹与若干 DLC 文件夹打成一个 NSP（整合打包）。每个标题各写一份 CNMT，
+    /// DLC 只写 Data NCA + AddOnContent CNMT，本体照常写 Program/Control + Application CNMT。</summary>
+    public string RunWithDlcs(IReadOnlyList<DlcInput> dlcs, string outputPath)
+    {
+        using RSA? signer = _options.NoSignNcaSig2 ? null : RSA.Create(2048);
+        var npdm = Npdm.Load(Path.Combine(_options.ExefsDir, "main.npdm"), _options.TitleId, signer?.ExportParameters(false).Modulus, out ulong titleId);
+        var nacp = Nacp.Load(Path.Combine(_options.ControlDir, "control.nacp"), _options.TitleId, _options.TitleName,
+            _options.TitlePublisher, !_options.NoPatchNacpLogo);
+        CheckDirectories(_options);
+        string nspPath = outputPath;
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(nspPath))!);
+        // v34：本体固定 Program + Control，HtmlDoc/LegalInfo 按需，每个 DLC 各有 1 个 Data NCA。
+        int contentCount = 2 + (_options.HtmlDocDir is null ? 0 : 1) + (_options.LegalInfoDir is null ? 0 : 1) + dlcs.Count;
+        int titleCount = 1 + dlcs.Count;
+        using (_nsp = new NspWriter(nspPath, contentCount, titleCount))
+        {
+            var records = new List<ContentRecord>();
+            CompressionSummary? summary = null;
+            records.Add(new ContentRecord(WriteProgramNca(titleId, npdm, signer, ref summary), Cnmt.ContentTypeProgram));
+            records.Add(new ContentRecord(WriteRomFsNca("Control", NcaContentType.Control, _options.ControlDir, titleId, ControlFiles(nacp)), Cnmt.ContentTypeControl));
+            if (_options.HtmlDocDir is { } html)
+                records.Add(new ContentRecord(WriteRomFsNca("HtmlDoc", NcaContentType.Manual, html, titleId, null), Cnmt.ContentTypeHtmlDocument));
+            if (_options.LegalInfoDir is { } legal)
+                records.Add(new ContentRecord(WriteRomFsNca("LegalInfo", NcaContentType.Manual, legal, titleId, null), Cnmt.ContentTypeLegalInformation));
+            uint required = _options.RequiredSystemVersion ?? (summary is null ? 0 : Options.CompressionMinSystemVersion);
+            WriteMeta(titleId, Cnmt.Build(titleId, _options.TitleVersion ?? 0, required, records));
+            // 每个 DLC：Data NCA + AddOnContent CNMT。
+            foreach (var dlc in dlcs)
+                WriteDlc(dlc);
+            _nsp.Finish();
+        }
+        OutputPath = nspPath;
+        PrintSummary(titleId, nspPath, null);
+        return nspPath;
+    }
+
+    /// <summary>v34：把解包出的 DLC 文件夹单独打包成一个 DLC NSP。</summary>
+    public string RunDlcOnly(DlcInput dlc, string outputPath)
+    {
+        using RSA? signer = _options.NoSignNcaSig2 ? null : RSA.Create(2048);
+        string nspPath = outputPath;
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(nspPath))!);
+        using (_nsp = new NspWriter(nspPath, 1, 1))
+        {
+            WriteDlc(dlc);
+            _nsp.Finish();
+        }
+        OutputPath = nspPath;
+        Ui.Info($"已创建 DLC NSP：{nspPath}（{ProgressReporter.Format(new FileInfo(nspPath).Length)}）");
+        return nspPath;
+    }
+
+    /// <summary>v34：写一个 DLC 的 Data NCA 与 AddOnContent CNMT。</summary>
+    private void WriteDlc(DlcInput dlc)
+    {
+        var sections = new NcaSection?[] { NcaSections.RomFs(RomFsBuilder.Build(dlc.DataDir), !_options.Plaintext, null) };
+        var data = _nsp.WriteNca(_writer, "Data", NcaContentType.Data, dlc.TitleId, sections, null);
+        var records = new List<ContentRecord> { new(data, Cnmt.ContentTypeData) };
+        WriteMeta(dlc.TitleId, Cnmt.BuildAddOn(dlc.TitleId, dlc.BaseId, records));
+    }
+
+    private void WriteMeta(ulong titleId, byte[] cnmt)
+    {
+        var pfs0 = Pfs0Builder.Build([(Cnmt.FileName(titleId, cnmt[0x0C]), new BytesSource(cnmt))]);
+        var sections = new NcaSection?[] { NcaSections.Pfs0(pfs0, NcaSections.MetaHashBlockSize, !_options.Plaintext) };
+        _nsp.WriteNca(_writer, "Meta", NcaContentType.Meta, titleId, sections, null, ".cnmt.nca");
+    }
+
     private void PrintSummary(ulong titleId, string nspPath, CompressionSummary? summary)
     {
         Ui.Info("");
@@ -159,7 +233,7 @@ internal sealed class Builder
             if (s.SharedBytes > 0)
                 Ui.Info($"RomFS 中的重复数据：{ProgressReporter.Format(s.SharedBytes)}，只存一份");
         }
-        Ui.Info($"Created NSP: {nspPath} ({ProgressReporter.Format(new FileInfo(nspPath).Length)})");
+        Ui.Info($"已创建 NSP：{nspPath}（{ProgressReporter.Format(new FileInfo(nspPath).Length)}）");
     }
 
     private sealed record CompressionSummary(long VirtualSize, long DataSize, long Lz4Blocks, long StoredBlocks, int EntryCount, long SharedBytes);

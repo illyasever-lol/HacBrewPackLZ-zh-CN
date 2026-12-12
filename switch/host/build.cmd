@@ -9,7 +9,7 @@ call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build
 set SW=%~dp0..
 set OUT=%~f1
 set FLAGS=/nologo /std:c++17 /O2 /EHsc /W3 /utf-8 /wd4267 /wd4244 /wd4996 /D_CRT_SECURE_NO_WARNINGS /D_SILENCE_CXX17_U8PATH_DEPRECATION_WARNING /DNOMINMAX /DWIN32_LEAN_AND_MEAN
-set CORE=%SW%\core\common.cpp %SW%\core\crypto.cpp %SW%\core\source.cpp %SW%\core\lz4.cpp %SW%\core\zstd.cpp %SW%\core\ncz.cpp %SW%\core\nca.cpp %SW%\core\nacp.cpp %SW%\core\ncaout.cpp %SW%\core\title.cpp %SW%\core\build.cpp %SW%\core\console.cpp %SW%\core\remote.cpp %SW%\host\host_sys.cpp %SW%\host\host_remote.cpp
+set CORE=%SW%\core\common.cpp %SW%\core\crypto.cpp %SW%\core\source.cpp %SW%\core\lz4.cpp %SW%\core\zstd.cpp %SW%\core\ncz.cpp %SW%\core\nca.cpp %SW%\core\nacp.cpp %SW%\core\ncaout.cpp %SW%\core\title.cpp %SW%\core\build.cpp %SW%\core\console.cpp %SW%\core\cardcheck.cpp %SW%\core\remote.cpp %SW%\host\host_sys.cpp %SW%\host\host_remote.cpp
 set APP=%SW%\app\canvas.cpp %SW%\app\app.cpp %SW%\app\app_saved.cpp %SW%\app\app_lists.cpp %SW%\app\app_work.cpp %SW%\app\app_actions.cpp %SW%\app\app_input.cpp %SW%\app\app_draw.cpp %SW%\app\app_help.cpp %SW%\app\app_problems.cpp %SW%\app\app_inside.cpp %SW%\app\app_picture.cpp %SW%\app\app_mono_font.cpp %SW%\app\app_built.cpp
 if not exist "%OUT%\obj" mkdir "%OUT%\obj"
 cl /nologo /O2 /W3 /std:c11 /c /Fo:"%OUT%\obj\\" %SW%\third_party\qrcodegen\qrcodegen.c

@@ -115,6 +115,9 @@ internal sealed class FormPage : Page
         {
             if (OptionCatalog.DecidesShown(option))
                 ShowPage(_page, keepScroll: true);
+            // What a name is like, under each part of it, changes, and may take another line.
+            else if (OptionCatalog.Names.Options.Contains(option))
+                Window.Relayout();
         });
         if (groups.Length > 1)
         {
@@ -497,9 +500,8 @@ internal sealed class SearchPage : Page
                 {
                     continue;
                 }
-                bool compressed = Path.GetFileName(path).Contains("[LZ4]", StringComparison.OrdinalIgnoreCase);
                 lock (_gate)
-                    _found.Add(new FoundFile(path, size) { Chosen = !compressed });
+                    _found.Add(new FoundFile(path, size) { Chosen = true });
                 PostRefresh();
             }
         }

@@ -41,6 +41,7 @@ build obj/ncaout.obj: cxx $sw/core/ncaout.cpp
 build obj/title.obj: cxx $sw/core/title.cpp
 build obj/build.obj: cxx $sw/core/build.cpp
 build obj/console.obj: cxx $sw/core/console.cpp
+build obj/cardcheck.obj: cxx $sw/core/cardcheck.cpp
 build obj/remote.obj: cxx $sw/core/remote.cpp
 build obj/host_sys.obj: cxx $sw/host/host_sys.cpp
 build obj/host_remote.obj: cxx $sw/host/host_remote.cpp
@@ -68,14 +69,14 @@ build obj/app_test.obj: cxx_test $sw/host/app_test.cpp
 build obj/app_check.obj: cxx_test $sw/host/app_check.cpp
 
 build hbptool.exe: link obj/common.obj obj/crypto.obj obj/source.obj obj/lz4.obj obj/zstd.obj obj/ncz.obj obj/nca.obj obj/nacp.obj obj/ncaout.obj $
-    obj/title.obj obj/build.obj obj/console.obj obj/remote.obj obj/host_sys.obj obj/host_remote.obj obj/hbptool.obj
+    obj/title.obj obj/build.obj obj/console.obj obj/cardcheck.obj obj/remote.obj obj/host_sys.obj obj/host_remote.obj obj/hbptool.obj
 
 build replace_test.exe: link obj/common.obj obj/crypto.obj obj/source.obj obj/lz4.obj obj/zstd.obj obj/ncz.obj obj/nca.obj obj/nacp.obj $
-    obj/ncaout.obj obj/title.obj obj/build.obj obj/console.obj obj/remote.obj obj/host_sys.obj obj/host_remote.obj obj/sim_console.obj $
+    obj/ncaout.obj obj/title.obj obj/build.obj obj/console.obj obj/cardcheck.obj obj/remote.obj obj/host_sys.obj obj/host_remote.obj obj/sim_console.obj $
     obj/replace_test.obj
 
 build app_test.exe: link obj/common.obj obj/crypto.obj obj/source.obj obj/lz4.obj obj/zstd.obj obj/ncz.obj obj/nca.obj obj/nacp.obj $
-    obj/ncaout.obj obj/title.obj obj/build.obj obj/console.obj obj/remote.obj obj/host_sys.obj obj/host_remote.obj obj/sim_console.obj $
+    obj/ncaout.obj obj/title.obj obj/build.obj obj/console.obj obj/cardcheck.obj obj/remote.obj obj/host_sys.obj obj/host_remote.obj obj/sim_console.obj $
     obj/canvas.obj obj/app.obj obj/app_saved.obj obj/app_lists.obj obj/app_work.obj obj/app_actions.obj obj/app_input.obj obj/app_draw.obj $
     obj/app_help.obj obj/app_problems.obj obj/app_inside.obj obj/app_picture.obj obj/app_mono_font.obj obj/app_built.obj obj/qrcodegen.obj obj/app_test.obj $
     obj/app_check.obj

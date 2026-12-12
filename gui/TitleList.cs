@@ -3,9 +3,10 @@ namespace HacBrewPackLz;
 /// <summary>The list on the main window: a title per row, then anything that couldn't be used, and then the notes. Along the top, what it shows:
 /// what's to do, what's done or everything, as on the Switch. A job has a view of its own: only its games, how each is going and then what came
 /// of it, with what it's doing along the top. Everything about a game, and all that can be done to it, is its Details, behind the info button
-/// at the end of its row, a double click or Enter; a right click has what can be done to it.</summary>
+/// at the end of its row, a double click or Enter; a right click has what can be done to it. The tick box at the top ticks or unticks them
+/// all, and the arrow beside it, or a right click on it, opens Tick all, Untick all and Worth it only (ticksMenu, below the given place).</summary>
 internal sealed class TitleList(Action<TitleRow> toggle, Action<bool> selectAll, Action<TitleRow> remove, Action<InputIssue> removeIssue, Action<string> showOutput,
-    Action<TitleRow> openDetails, Action<TitleRow, Rect> gameMenu, Action<GamesShown> setView) : Widget
+    Action<TitleRow> openDetails, Action<TitleRow, Rect> gameMenu, Action<GamesShown> setView, Action<Rect> ticksMenu) : Widget
 {
     private const int TickColumn = 40;
     private const int TickSize = 18;
@@ -26,6 +27,7 @@ internal sealed class TitleList(Action<TitleRow> toggle, Action<bool> selectAll,
         Row,
         Tick,
         TickAll,
+        TicksMenu,
         Remove,
         Output,
         Info,
@@ -91,8 +93,9 @@ internal sealed class TitleList(Action<TitleRow> toggle, Action<bool> selectAll,
         }
         _rows = state.Rows;
         _issues = state.Issues;
-        // Below a job's games, once it's over, what to know about what it made, wrapped as the notes are.
-        _notes = state.Job is { } job ? job.Said : state.Notes;
+        // Below a job's games, once it's over, what to know about what it made, wrapped as the notes are. That a later update may need the
+        // original game is said in the status line as the job starts instead, where a job of many games can't push it out of sight.
+        _notes = state.Job is { } job ? job.Said.Where(n => n != TitleJob.LaterUpdateMayNeedOriginal).ToArray() : state.Notes;
         _view = state.View;
         _views = state.ViewsOffered;
         for (int i = 0; i < _views.Length; i++)
@@ -173,7 +176,7 @@ internal sealed class TitleList(Action<TitleRow> toggle, Action<bool> selectAll,
         {
             var probe = new Rect(Bounds.X, 0, Bounds.W, 0);
             for (int i = 0; i < _issues.Length; i++)
-                _tailHeights[i] = Math.Max(S(RowHeight), Window.TextHeight(_issues[i].Message, Fonts.Small, IssueText(probe).W) + S(12));
+                _tailHeights[i] = Math.Max(S(RowHeight), Window.TextHeight(Help.IssueLine(_issues[i]), Fonts.Small, IssueText(probe).W) + S(12));
             // A note with a link stays on one line, as it's short: only the others can need more.
             for (int i = 0; i < _notes.Length; i++)
                 _tailHeights[_issues.Length + i] = Math.Max(S(NoteHeight), Window.TextHeight(_notes[i], Fonts.Small, NoteText(probe).W) + S(16));
@@ -201,6 +204,7 @@ internal sealed class TitleList(Action<TitleRow> toggle, Action<bool> selectAll,
             if (_rows.Length > 0)
                 PaintTick(g, TickBox(new Rect(Bounds.X, Bounds.Y, Bounds.W, S(HeaderHeight))), _rows.All(r => r.Selected), _rows.Any(r => r.Selected), _hoverPart == Part.TickAll && !_busy);
             // What's shown, with how many games each view has, as one control over the game column where a column would only say "名称":
+
             // the one shown is filled in, as on the Switch, so it doesn't read as one more column heading, and each can be clicked.
             var control = ViewsControl();
             g.FillRound(control, control.H / 2f, Theme.IsDark ? p.Background : p.Hover);
@@ -361,6 +365,8 @@ internal sealed class TitleList(Action<TitleRow> toggle, Action<bool> selectAll,
 
         var (after, afterColor, saved, savedColor) = Result(row);
         bool shown = row.Selected || _job is not null;
+        // v45：发送态与普通行共用右对齐轴，与表头「处理后」对齐。
+        // v43 的 DT_CENTER、v44 的实测居中都落在列几何中心，比右对齐的表头偏左约 26px（逐像素测量）。
         g.Text(after, numbers with { X = columnAfter, W = S(ColumnAfter) }, Fonts.Body, shown ? afterColor : p.Faint, TextFlags.Line | TextFlags.Right);
         if (columnSaved > 0)
         {
@@ -373,8 +379,8 @@ internal sealed class TitleList(Action<TitleRow> toggle, Action<bool> selectAll,
             {
                 g.Text(saved, numbers with { X = columnSaved, Y = r.Y + S(8), W = S(ColumnSaved), H = S(22) }, Fonts.Strong, shown ? savedColor : p.Faint, TextFlags.Line | TextFlags.Right);
                 var bar = new Rect(columnSaved + S(ColumnSaved) - S(56), r.Y + S(33), S(56), S(4));
-                // How far the game being done has got, or what a game saves, coloured from the left on a quiet track, as on the Switch: one
-                // green, stronger the more it saves. What it saves glides to a new figure.
+                // How far the game being done has got, or what a game saves, filled from the left on a quiet track as on the Switch: in the app's
+                // own colour, or amber when it isn't worth it. What it saves glides to a new figure.
                 double drawn = Math.Min(share, 1);
                 if (working)
                     _barsShown.Remove(row.Key);
@@ -382,7 +388,7 @@ internal sealed class TitleList(Action<TitleRow> toggle, Action<bool> selectAll,
                     drawn = BarShown(row.Key).Towards(drawn, Window);
                 g.FillRound(bar, bar.H / 2, p.Border);
                 g.FillRound(bar with { W = Math.Max(bar.H, (int)Math.Round(bar.W * drawn)) }, bar.H / 2,
-                    !shown ? p.Faint : working ? savedColor : SavingColor.For(drawn));
+                    !shown ? p.Faint : working ? savedColor : row.State == RowState.Ready && row.BelowMinimum is not null ? p.Warn : p.Accent);
             }
             else
             {
@@ -410,7 +416,7 @@ internal sealed class TitleList(Action<TitleRow> toggle, Action<bool> selectAll,
         if (hovered && !_busy)
             g.Fill(r, p.Hover);
         g.Icon(Glyph.Warning, new Rect(r.X + S(14), r.Y, S(20), r.H), 15, p.Warn);
-        g.Text(issue.Message, IssueText(r), Fonts.Small, p.Warn, TextFlags.Wrapped);
+        g.Text(Help.IssueLine(issue), IssueText(r), Fonts.Small, p.Warn, TextFlags.Wrapped);
         if (hovered && !_busy)
             PaintRowButton(g, RemoveButton(r), Glyph.Close, _hoverPart == Part.Remove);
         g.Fill(new Rect(r.X + S(16), r.Bottom - 1, r.W - S(32), 1), p.Border);
@@ -447,6 +453,11 @@ internal sealed class TitleList(Action<TitleRow> toggle, Action<bool> selectAll,
             for (int i = 0; i < _views.Length; i++)
                 yield return ($"view_{_views[i].ToString().ToLowerInvariant()}", ViewArea(i), ViewLabel(i));
             yield return ("rows", Bounds, $"{_rows.Length}");
+            // The tick box at the top, with how many it says are ticked, and the arrow beside it.
+            if (_rows.Length > 0)
+                yield return ("tick_all", TickBox(new Rect(Bounds.X, Bounds.Y, Bounds.W, S(HeaderHeight))), _rows.All(r => r.Selected) ? "all" : _rows.Any(r => r.Selected) ? "some" : "none");
+            if (ArrowShown)
+                yield return ("tick_menu", TicksArrow(), _busy ? "outline" : "");
             if (Columns().now is > 0 and var now)
             {
                 int width = Window.TextWidth("当前", Fonts.Small);
@@ -462,6 +473,14 @@ internal sealed class TitleList(Action<TitleRow> toggle, Action<bool> selectAll,
             yield return ($"said_{i}", NameArea(row, columnNow, columnAfter) with { Y = row.Y + S(29), H = S(18) }, Said(_rows[i]).text);
             yield return ($"info_{i}", InfoButton(row), "");
             yield return ($"result_{i}", row, $"{Result(_rows[i]).after}|{Result(_rows[i]).saved}");
+            if (_job is null)
+                yield return ($"tick_{i}", TickBox(row), $"{(_rows[i].Selected ? "ticked" : "unticked")} {_rows[i].Name}");
+        }
+        // What's said below the games, where it's drawn.
+        for (int i = 0; i < _notes.Length; i++)
+        {
+            int index = _rows.Length + _issues.Length + i;
+            yield return ($"note_{i}", new Rect(Bounds.X, area.Y + ItemTop(index) - _scroll.Offset, Bounds.W, ItemHeight(index)), _notes[i]);
         }
     }
 
@@ -508,7 +527,7 @@ internal sealed class TitleList(Action<TitleRow> toggle, Action<bool> selectAll,
                 g.Icon(Glyph.Close, round, 9, p.OnAccent);
                 break;
             default:
-                g.StrokeRound(round, round.H / 2f, _job is { Running: false } && (row.BelowMinimum is not null || row.IsCompressed) ? p.Warn : p.StrongBorder);
+                g.StrokeRound(round, round.H / 2f, _job is { Running: false } && row.LeftOut is not null ? p.Warn : p.StrongBorder);
                 break;
         }
     }
@@ -533,10 +552,12 @@ internal sealed class TitleList(Action<TitleRow> toggle, Action<bool> selectAll,
                 return ("等待中", p.Faint);
             string? reason = row.BelowMinimum ?? (row.IsCompressed ? "已压缩" : null);
             return reason is null ? ("未完成", p.Faint) : ($"已跳过：{reason}", p.Warn);
+
         }
-        // On Done, each game's own line, as that it saves nothing worth it goes without saying there, unless its developer compressed it.
+        // On Done, each game's own line, as that it saves nothing worth it goes without saying there.
         if (OnDone)
             return row.IsCompressed && row.Estimate?.ByMakers == true ? ("发行商已自行压缩", p.Good) : (Capitalized(row.Detail), p.SubText);
+
         return (Capitalized(row.DetailWithEstimate), row.BelowMinimum is not null ? p.Warn : p.SubText);
     }
 
@@ -562,7 +583,8 @@ internal sealed class TitleList(Action<TitleRow> toggle, Action<bool> selectAll,
     /// bold, so nothing moves when another one is chosen.</summary>
     private Rect ViewArea(int index)
     {
-        int x = Bounds.X + S(TickColumn) + S(6) + S(3);
+        // After the arrow beside the tick box, wherever that's shown or not, so the views don't move.
+        int x = TicksArrow().Right + S(6) + S(3);
         index = Math.Min(index, _views.Length - 1);
         for (int i = 0; i < index; i++)
             x += SegmentWidth(i);
@@ -581,6 +603,15 @@ internal sealed class TitleList(Action<TitleRow> toggle, Action<bool> selectAll,
     }
 
     private Rect TickBox(Rect row) => new(row.X + (S(TickColumn) + S(12) - S(TickSize)) / 2, row.Y + (row.H - S(TickSize)) / 2, S(TickSize), S(TickSize));
+
+    /// <summary>The arrow beside the tick box at the top of the list.</summary>
+    private Rect TicksArrow()
+    {
+        var box = TickBox(new Rect(Bounds.X, Bounds.Y, Bounds.W, S(HeaderHeight)));
+        return new Rect(box.Right + S(1), Bounds.Y + (S(HeaderHeight) - S(24)) / 2, S(16), S(24));
+    }
+
+    private bool ArrowShown => _job is null && _rows.Length > 0 && (!_busy || _measuring);
 
     private void PaintTick(Gfx g, Rect box, bool ticked, bool partly, bool hovered)
     {
@@ -615,9 +646,9 @@ internal sealed class TitleList(Action<TitleRow> toggle, Action<bool> selectAll,
         // While sending, what the Switch has read of each one is what matters.
         if (_send is { } send)
         {
-            if (send.IsSettled(row.Files))
+            if (send.IsSettled(row.SendFiles))
                 return ("已发送", p.Good, "", p.Text);
-            if (send.Of(row.Files) is { length: > 0 } sent)
+            if (send.Of(row.SendFiles) is { length: > 0 } sent)
                 return ($"正在发送 {sent.read * 100 / sent.length}%", p.Accent, "", p.Text);
         }
         switch (row.State)
@@ -708,8 +739,8 @@ internal sealed class TitleList(Action<TitleRow> toggle, Action<bool> selectAll,
     private (int index, Part part) PartAt(int x, int y)
     {
         var area = ListArea;
-        if (_job is null && _rows.Length > 0 && y >= Bounds.Y && y < Bounds.Y + S(HeaderHeight) && x >= Bounds.X && x < Bounds.X + S(TickColumn) + S(12))
-            return (-1, Part.TickAll);
+        if (_job is null && _rows.Length > 0 && y >= Bounds.Y && y < Bounds.Y + S(HeaderHeight) && x >= Bounds.X && x < TicksArrow().Right)
+            return (-1, x < TicksArrow().X ? Part.TickAll : Part.TicksMenu);
         for (int i = 0; i < _views.Length && !IsEmpty && _job is null; i++)
         {
             if (ViewArea(i).Contains(x, y))
@@ -787,10 +818,22 @@ internal sealed class TitleList(Action<TitleRow> toggle, Action<bool> selectAll,
         // Measuring goes on behind the list, so the views and a game's Details still open, as on the home screen and Android.
         // v19：后台读取期间点的 X 交给 Session 排队，等读完再删，别让它看起来毫无反应。
         if (_busy && part != Part.Remove && !(_measuring && (part == Part.Info || part == Part.View)))
+
             return;
-        if (part == Part.TickAll)
+        if (part == Part.TickAll && _busy)
+        {
+            var box = TickBox(new Rect(Bounds.X, Bounds.Y, Bounds.W, S(HeaderHeight)));
+            ticksMenu(new Rect(box.X, Bounds.Y, TicksArrow().Right - box.X, S(HeaderHeight)));
+        }
+        else if (part == Part.TickAll)
         {
             selectAll(!_rows.All(r => r.Selected));
+        }
+        else if (part == Part.TicksMenu)
+        {
+            // Below the box and its arrow, as a menu goes below its button.
+            var box = TickBox(new Rect(Bounds.X, Bounds.Y, Bounds.W, S(HeaderHeight)));
+            ticksMenu(new Rect(box.X, Bounds.Y, TicksArrow().Right - box.X, S(HeaderHeight)));
         }
         else if (part == Part.Tick)
         {
@@ -824,11 +867,17 @@ internal sealed class TitleList(Action<TitleRow> toggle, Action<bool> selectAll,
             openDetails(_rows[index]);
     }
 
-    /// <summary>What can be done to the game, at the pointer, which it selects.</summary>
+    /// <summary>What can be done to the game, at the pointer, which it selects. On the tick box at the top, its menu.</summary>
     public override void RightClick(int x, int y)
     {
         var (index, part) = PartAt(x, y);
-        if (index < 0 || index >= _rows.Length || part is Part.View or Part.TickAll or Part.ScrollBar)
+        if (part is Part.TickAll or Part.TicksMenu)
+        {
+            if (!_busy || _measuring)
+                ticksMenu(new Rect(x, y, 0, 0));
+            return;
+        }
+        if (index < 0 || index >= _rows.Length || part is Part.View or Part.ScrollBar)
             return;
         _selected = index;
         gameMenu(_rows[index], new Rect(x, y, 0, 0));

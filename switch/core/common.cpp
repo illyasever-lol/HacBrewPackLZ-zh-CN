@@ -1,5 +1,6 @@
 #include "common.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdarg>
 #include <cstdio>
@@ -115,6 +116,29 @@ bool containsNoCase(const std::string& text, const std::string& part) {
             return true;
     }
     return false;
+}
+
+i64 roomToHold(i64 held, i64 end, i64 step, i64 free, i64 keep) {
+    i64 most = held + free - keep;
+    i64 wanted = std::max(end, held + step);
+    if (wanted <= most)
+        return wanted;
+    return end <= most ? std::max(end, held) : -1;
+}
+
+std::string keptFree(i64 keep, i64 total) {
+    if (total > 0 && keep > RoomToKeep && keep == roomToKeepOn(total))
+        return formatSize(keep) + " (2% of it)";
+    return formatSize(keep);
+}
+
+std::string noRoomToKeep(const char* where, i64 keep, i64 total) {
+    return format("There isn't enough room on %s: the new copy came to more than expected, and %s has to stay free there. Nothing was changed", where,
+                  keptFree(keep, total).c_str());
+}
+
+std::string roomNotKnown(const char* where, const std::string& code) {
+    return format("Couldn't tell how much room is left on %s (%s), so nothing more was written. Nothing was changed", where, code.c_str());
 }
 
 void Progress::report(i64 done, i64 output) {

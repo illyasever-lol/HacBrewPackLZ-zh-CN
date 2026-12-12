@@ -36,6 +36,10 @@ internal sealed class Options
     public uint? TitleVersion;
     public uint? RequiredSystemVersion;
     public ulong TitleId;
+    /// <summary>v33 游戏分身：非 0 时把本游戏的本体/更新/DLC 以该 TID 重打包；0 表示普通重打包。</summary>
+    public ulong CloneTitleId;
+    /// <summary>v33 游戏分身：新 TID 与原 TID 之差，用于平移本体与全部 DLC 的关联 ID。</summary>
+    public long CloneDelta;
     public string? TitleName;
     public string? TitlePublisher;
 
@@ -52,6 +56,9 @@ internal sealed class Options
     /// <summary>v21：1.4.3 起自建的整合打包开关。开启后同一 ApplicationId 的本体/更新/DLC
     /// 一次写进一个 NSP，每个标题各保留一份 CNMT。</summary>
     public bool MergeDlc;
+
+    /// <summary>Which parts a game's new file name has.</summary>
+    public NameParts Name = new(true, true, true, true);
 
     /// <summary>Titles that would save less than this percentage aren't worth the time. Zero means none are left out.</summary>
     public int MinSavingPercent;
@@ -137,6 +144,7 @@ internal sealed class Options
                 case "--keyareakey": o.KeyAreaKey = NcaCrypto.ParseHex(Value(), 16, arg); break;
                 case "--sdkversion": ParseSdkVersion(o, Value(), arg); break;
                 case "--titleid": o.TitleId = NcaCrypto.ParseHexU64(Value(), arg); break;
+                case "--clonename": break; // v33 游戏分身是 GUI 门控开关；TID 由会话直接设置，不由此参数携带
                 case "--titlename": o.TitleName = Value(); break;
                 case "--titlepublisher": o.TitlePublisher = Value(); break;
                 case "--titleversion": o.TitleVersion = ParseOptionalVersion(Value(), arg); break;
@@ -146,7 +154,15 @@ internal sealed class Options
                 case "--blocksize": o.BlockSize = ParseBlockSize(Value()); break;
                 case "--threads": o.Threads = ParseInt(Value(), 1, 1024, arg); break;
                 case "--verify": o.VerifyAfterBuild = true; break;
-                case "--mergedlc": o.MergeDlc = true; break;
+case "--mergedlc": o.MergeDlc = true; break;
+                case "--separatedlc": o.SeparateDlc = true; break;
+                case "--noidinname": o.Name = o.Name with { TitleId = false }; break;
+                case "--noversioninname": o.Name = o.Name with { Version = false, Readable = false }; break;
+                case "--versioninname":
+                    o.Name = FileNames.WithVersion(o.Name, Value().Trim()) ?? throw new ToolException($"{arg} takes {string.Join(", ", FileNames.VersionChoices)}");
+                    break;
+                case "--nodlccountinname": o.Name = o.Name with { DlcCount = false }; break;
+                case "--nolz4inname": o.Name = o.Name with { Lz4 = false }; break;
                 case "--minsaving": o.MinSavingPercent = ParsePercent(Value(), arg); break;
                 case "--hidesmall": o.HideSmall = true; break;
                 case "--noautoupdate": break; // only means something to the home screen and the GUI

@@ -41,8 +41,8 @@ internal static class RomFsBuilder
 
     private static readonly Comparison<byte[]> KeyOrder = (a, b) => a.AsSpan().SequenceCompareTo(b);
 
-    /// <param name="replacements">In-memory contents to use instead of the file on disk, keyed by top level file name.</param>
-    public static DataSource Build(string directory, IReadOnlyDictionary<string, byte[]>? replacements = null)
+    /// <param name="replacements">In-memory contents to use instead of the file on disk, keyed by top level file name. Null leaves the file out.</param>
+    public static DataSource Build(string directory, IReadOnlyDictionary<string, byte[]?>? replacements = null)
     {
         var root = new DirNode { Name = [], SortKey = [], HostPath = directory };
         var dirs = new List<DirNode>();
@@ -236,7 +236,7 @@ internal static class RomFsBuilder
 
     /// <param name="within">Where each folder on the way here really is. A link to a folder is followed, so nothing in it is left out, but one
     /// back to a folder it's in would go round for ever, until the program ran out of stack and vanished.</param>
-    private static void Visit(DirNode dir, List<DirNode> allDirs, List<FileNode> allFiles, IReadOnlyDictionary<string, byte[]>? replacements, List<string> within)
+    private static void Visit(DirNode dir, List<DirNode> allDirs, List<FileNode> allFiles, IReadOnlyDictionary<string, byte[]?>? replacements, List<string> within)
     {
         var childDirs = new List<DirNode>();
         var childFiles = new List<FileNode>();
@@ -252,8 +252,8 @@ internal static class RomFsBuilder
             else
             {
                 byte[]? replacement = null;
-                if (dir.Parent is null)
-                    replacements?.TryGetValue(entry.Name, out replacement);
+                if (dir.Parent is null && replacements is not null && replacements.TryGetValue(entry.Name, out replacement) && replacement is null)
+                    continue;
                 long size = replacement?.Length ?? ((FileInfo)entry).Length;
                 childFiles.Add(new FileNode
                 {

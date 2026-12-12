@@ -1217,7 +1217,7 @@ NcaWriter::NcaWriter(const u8* headerKey, const u8* keyAreaEncryptionKey, const 
     : _headerKey(headerKey, headerKey + 32), _keyAreaEncryptionKey(keyAreaEncryptionKey, keyAreaEncryptionKey + 16), _sectionKey(sectionKey, sectionKey + 16), _keyGeneration(keyGeneration) {}
 
 i64 NcaWriter::totalSize(const NcaSections& sections) {
-    i64 position = HeaderRegionSize;
+    i64 position = FirstSectionStart;
     for (auto& section : sections) {
         if (section)
             position += alignToSector(section->data->length());
@@ -1226,7 +1226,7 @@ i64 NcaWriter::totalSize(const NcaSections& sections) {
 }
 
 Bytes NcaWriter::header(NcaContentType contentType, u64 titleId, const std::vector<Place>& places, i64 total, bool sign, int contentIndex, u32 sdkOverride) const {
-    Bytes header(HeaderRegionSize);
+    Bytes header(FirstSectionStart);
     u8* h = header.data();
     memcpy(h + 0x200, "NCA3", 4);
     h[0x205] = (u8)contentType;
@@ -1265,7 +1265,7 @@ Bytes NcaWriter::header(NcaContentType contentType, u64 titleId, const std::vect
 NcaInfo NcaWriter::write(NcaStream& output, NcaContentType contentType, u64 titleId, NcaSections& sections, bool sign, Progress* progress, int contentIndex, u32 sdkOverride) {
     constexpr size_t ChunkSize = 1 << 20;
 
-    i64 position = HeaderRegionSize;
+    i64 position = FirstSectionStart;
     std::vector<i64> sizes(sections.size());
     std::vector<Place> places(sections.size());
     for (size_t i = 0; i < sections.size(); i++) {
@@ -1281,11 +1281,11 @@ NcaInfo NcaWriter::write(NcaStream& output, NcaContentType contentType, u64 titl
     Bytes head = header(contentType, titleId, places, position, sign, contentIndex, sdkOverride);
 
     Sha256 hash;
-    output.write(head.data(), HeaderRegionSize);
-    hash.update(head.data(), HeaderRegionSize);
+    output.write(head.data(), head.size());
+    hash.update(head.data(), head.size());
 
     std::unique_ptr<u8[]> buffer(new u8[ChunkSize]);
-    i64 fileOffset = HeaderRegionSize;
+    i64 fileOffset = FirstSectionStart;
     i64 written = 0;
     AesCtr ctr(_sectionKey.data());
     for (size_t i = 0; i < sections.size(); i++) {
@@ -1322,8 +1322,8 @@ NcaInfo NcaWriter::write(NcaStream& output, NcaContentType contentType, u64 titl
 // Writing while it's made
 
 NcaBuilder::NcaBuilder(NcaWriter& writer, NcaStream& output, i64 holdInMemory, bool compareReadBack)
-    : _writer(writer), _output(output), _holdLeft(holdInMemory), _compare(compareReadBack), _ctr(writer._sectionKey.data()), _chunk(new u8[ChunkSize]), _position(NcaWriter::HeaderRegionSize), _places(NcaFile::SectionCount) {
-    Bytes reserved(NcaWriter::HeaderRegionSize);
+    : _writer(writer), _output(output), _holdLeft(holdInMemory), _compare(compareReadBack), _ctr(writer._sectionKey.data()), _chunk(new u8[ChunkSize]), _position(NcaWriter::FirstSectionStart), _places(NcaFile::SectionCount) {
+    Bytes reserved(NcaWriter::FirstSectionStart);
     _output.write(reserved.data(), reserved.size());
 }
 
@@ -1417,11 +1417,12 @@ void NcaBuilder::addCompressed(int index, const SourcePtr& image, int blockSize,
 
 NcaInfo NcaBuilder::finish(NcaContentType contentType, u64 titleId, bool sign, int contentIndex, u32 sdkOverride) {
     Bytes head = _writer.header(contentType, titleId, _places, _position, sign, contentIndex, sdkOverride);
-    _output.overwrite(0, head.data(), head.size());
+    // The zeros after the header are there already.
+    _output.overwrite(0, head.data(), NcaWriter::HeaderRegionSize);
 
     Sha256 hash;
     hash.update(head.data(), head.size());
-    i64 position = NcaWriter::HeaderRegionSize;
+    i64 position = NcaWriter::FirstSectionStart;
     size_t index = 0;
     if (!_held.empty()) {
         i64 inMemory = 0;
@@ -1446,7 +1447,8 @@ NcaInfo NcaBuilder::finish(NcaContentType contentType, u64 titleId, bool sign, i
             Bytes back(head.size());
             _output.readBack(0, back.data(), back.size());
             if (back != head)
-                throw ToolError("写入内容回读不一致，存储卡可能有问题");
+                throw DamagedData("写入内容回读不一致，存储卡可能有问题");
+
         }
 
         // The next piece is already on its way while this one gets hashed, so neither the card nor the processor is waiting for the other.
@@ -1491,7 +1493,8 @@ NcaInfo NcaBuilder::finish(NcaContentType contentType, u64 titleId, bool sign, i
                     u8 digest[DigestSize];
                     sha256(piece->bytes.get(), written.size, digest);
                     if (memcmp(digest, written.digest, DigestSize) != 0)
-                        throw ToolError("写入内容回读不一致，存储卡可能有问题");
+                        throw DamagedData("写入内容回读不一致，存储卡可能有问题");
+
                 }
                 hash.update(piece->bytes.get(), written.size);
                 position += written.size;

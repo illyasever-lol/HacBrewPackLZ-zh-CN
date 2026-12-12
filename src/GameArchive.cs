@@ -38,7 +38,7 @@ internal sealed class GameArchive : IDisposable
         FilePath = path;
 
         // Sharing delete: a list of inputs in the console screen or the GUI shouldn't stop anyone tidying up their files.
-        _handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        _handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         Length = RandomAccess.GetLength(_handle);
         _file = new HandleSource(_handle, Length);
         try
